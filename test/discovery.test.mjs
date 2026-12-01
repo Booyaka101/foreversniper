@@ -275,6 +275,31 @@ test('the first full snapshot also queues TSM candidates before learning its own
   complete(6500,10,10000,10); assert(#admitted==1 and admitted[1].sweep.verified)
 `));
 
+for (const [label,price,cheap,expensive,outcome] of [
+  ['16c under the 100c reference floor',16,1,20,'market'],
+  ['100 discounted units plus 600 expensive competitors',16,100,600,'dump'],
+  ['one discounted unit plus 600 expensive competitors',16,1,600,null],
+]) test(`zero-based snapshot and browse agree: ${label}`, () => tsmCheck(`
+  market(); cfg.quiet=true; cfg.profit=1; db.watch={}; S.scansDone=0; S.scanning=true
+  S.browseRecorded=19; db.shape={}; local seen={}
+  local function err(_,msg) error(msg) end
+  local function after() end
+  local function dbg() end
+  function S.resumeDeferredDeepScan() end
+  C_AuctionHouse.GetNumReplicateItems=function() return 2 end
+  C_AuctionHouse.GetReplicateItemInfo=function(i)
+    assert(i==0 or i==1,'replicate index outside 0..N-1'); seen[i]=(seen[i] or 0)+1
+    local n=i==0 and ${cheap} or ${expensive}
+    return nil,nil,n,nil,nil,nil,nil,nil,nil,n*(i==0 and ${price} or 10000),nil,nil,nil,nil,nil,nil,123,true
+  end
+  ${section('local function completeScan(', '\n-- Scan engine,')}
+  completeScan('parity')
+  assert(seen[0]==1 and seen[1]==1 and S.browseRecorded==19)
+  assert(S.scansDone==1 and S.liveCandidates[123] and #admitted==0)
+  complete(${price},${cheap},10000,${expensive})
+  ${outcome ? `assert(#admitted==1 and admitted[1].sweep.kind=='${outcome}' and admitted[1].sweep.units==${cheap})` : `assert(#admitted==0 and db.ahDecisions.counts['validation: overhang']==1)`}
+`));
+
 test('TSM commands inspect a reference and preserve an explicit local-only choice', () => tsmCheck(`
   market()
   local function command(rest)
@@ -286,6 +311,19 @@ test('TSM commands inspect a reference and preserve an explicit local-only choic
   command('off'); assert(cfg.tsm==false and S.marketReference(123)==nil)
   command('bad'); assert(cfg.tsm==false)
   command('on'); assert(S.marketReference(123)==10000)
+`));
+
+test('a full snapshot resolves a name watch by item ID without a link and keeps browse pagination', () => run(
+  setup.replace('local watchByID={}', `local watchByID,watchByName={}, {cloth={maxPrice=200}}
+    local function strlower(s) return s:lower() end
+    local function anyGetItemInfo(id) assert(id==123); return 'Cloth' end
+    ${section('local nameByKey =', '\n-- Alert UI')}
+    local function watchMaxFor(id,w) return w.maxPrice end`)
+    + `ForeverSniperTSM={reference=function() end}\n` + covered + production + helpers + `
+    db.watch={['n:cloth']=watchByName.cloth}; S.browseRecorded=7
+    S.processSnapshotRows({{itemKey={itemID=123},minPrice=100,totalQuantity=1}})
+    assert(db.watch['123'] and not db.watch['n:cloth'] and S.liveCandidates[123].kind=='watch')
+    assert(S.browseRecorded==7 and not db.book[123])
 `));
 
 test('every deep-scan page evaluates new rows before learning and still needs live tiers', () => tsmCheck(`

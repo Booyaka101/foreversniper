@@ -6,6 +6,13 @@ you can choose to buy. TradeSkillMaster is not required.
 
 ## Scan scheduling
 
+`/fsn scan` requests a full snapshot. If an item search or the shared throttle
+is busy, one manual request can wait up to 30 seconds for a ready slot. A
+focused deal, purchase, prepared sell form or cooldown still takes precedence.
+The full scan reads client indices `0..N-1`, groups changed items once, and
+uses the same discovery rules as browse before updating the price book. Only
+complete live item tiers can validate a purchase, including a bulk dump.
+
 Server-ready and result events wake the scanner without waiting for its fallback
 timer. Event bursts are coalesced and deferred, including synchronous cached
 replies. Routine queries retain one-second spacing. A newly detected batch bargain
