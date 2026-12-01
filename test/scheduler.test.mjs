@@ -652,7 +652,7 @@ test('routine-only measurements exclude crossing a deep scan but retain its wall
   db.book={[123]={s={100}}}
   assert(S.startBatch()); S.readBatch()
   now=102; assert(S.startBatch()); S.readBatch()
-  S.deepScan={idx=4,started=102,rows=0}; now=180; deepNext()
+  S.deepScan={idx=4,completed=3,started=102,rows=0}; now=180; deepNext()
   now=181; assert(S.startBatch()); S.readBatch()
   now=184; assert(S.startBatch()); S.readBatch()
   local all=S.sweepStats.batchLanes.coverage; local clean=db.routineRevisits.coverage
@@ -958,6 +958,17 @@ test('Forever discovery and deep scans cover live reagent and miscellaneous clas
   for i=1,10 do local id=nextCategory().classID; counts[id]=(counts[id] or 0)+1 end
   assert(counts[7]==3 and counts[0]==3 and counts[5]==2 and counts[15]==2)
   assert(SCAN_CATEGORIES[3].classID==5 and SCAN_CATEGORIES[4].classID==15)
+`));
+
+test('a timed-out deep pass keeps its cutoff and rotates first class without claiming completion', () => check(`
+  startDeepScan(true); local first=S.deepScan
+  now=now+121; first.ticker.fn()
+  assert(not S.deepScan and not db.lastDeepScan)
+  startDeepScan(true); assert(S.deepScan.idx==2)
+  deepNext(); assert(S.deepScan.idx==3)
+  deepNext(); assert(S.deepScan.idx==4)
+  deepNext(); assert(S.deepScan.idx==1 and not db.lastDeepScan)
+  deepNext(); assert(not S.deepScan and db.lastDeepScan==now)
 `));
 
 test('discovery receives every fourth slot with automatic targets available', () => check(`

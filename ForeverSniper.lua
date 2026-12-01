@@ -4817,19 +4817,22 @@ end
 deepNext = function()
     local d = S.deepScan
     if not d then return end
-    local nxt = SCAN_CATEGORIES[(d.idx or 1) + 1]
-    if not nxt then
+    local completed=(d.completed or 0)+1
+    if completed>=#SCAN_CATEGORIES then
         local secs = math.floor(GetTime() - (d.started or GetTime()) + 0.5)
         db.lastDeepScan = time()
+        S.deepStartIndex=nil
         S.deepScan = nil
         S.routineSince=GetTime()
         if d.ticker then d.ticker:Cancel() end
         updateScanPage()
         printf("|cffffd100Deep scan done|r: %s rows across %d categories in %ds - the book is primed.",
-            tostring(d.rows or 0), d.idx or 0, secs)
+            tostring(d.rows or 0), completed, secs)
         return
     end
-    d.idx, d.cat, d.pages, d.received = d.idx + 1, nxt, 0, false
+    d.completed=completed
+    d.idx=d.idx % #SCAN_CATEGORIES+1
+    d.cat, d.pages, d.received = SCAN_CATEGORIES[d.idx], 0, false
     deepSend()
 end
 
@@ -4914,9 +4917,10 @@ startDeepScan = function(force)
             return
         end
     end
-    S.deepScan = { idx = 1, cat = SCAN_CATEGORIES[1], pages = 0, rows = 0, started = GetTime() }
+    local idx=S.deepStartIndex or 1
+    S.deepScan = { idx = idx, cat = SCAN_CATEGORIES[idx], pages = 0, rows = 0, started = GetTime() }
     printf("deep scan: paging every %s listing into the book (item checks continue between pages)...",
-        SCAN_CATEGORIES[1].name)
+        SCAN_CATEGORIES[idx].name)
     S.deepScan.ticker = C_Timer.NewTicker(0.5, function()
         local d = S.deepScan
         if not d then return end
@@ -4935,8 +4939,12 @@ startDeepScan = function(force)
             d.pauseTick = nil
         end
         if not cfg.enabled or GetTime() - d.started > 120 then
+            -- No cursor survives a new browse query. Give the next category
+            -- first turn, then wrap and revisit this partial category last.
+            S.deepStartIndex=d.idx % #SCAN_CATEGORIES+1
             deepAbort(false)
-            printf("deep scan stopped: disabled or no completion within two minutes.")
+            printf("deep scan time limit: %d rows; %d/%d categories finished; interrupted %s; next pass starts at %s.",
+                d.rows,d.completed or 0,#SCAN_CATEGORIES,d.cat.name,SCAN_CATEGORIES[S.deepStartIndex].name)
             return
         end
         if blizzardBrowseActive() then return end -- the crash guard applies here too
