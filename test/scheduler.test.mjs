@@ -106,6 +106,23 @@ end
 `;
 function check(code) { run(setup + production + helpers + code); }
 
+test('near-miss sample waits for readiness and consumes one ordinary slot; only diagnostic depth is stored', () => check(`
+  S.ahDecisions={}
+  S.depthSamplePending={id=321,at=now,floor=75,reference=100,ceiling=70}
+  ready=false; sweepQuery(); assert(#queries==0 and S.depthSamplePending)
+  ready=true; sweepQuery()
+  assert(count("target",321)==1 and S.autoSearch.sample and not S.liveCandidate)
+  local function readCommodityTiers() return {tiers={{price=110,quantity=2},{price=74,quantity=1},
+    {price=90,quantity=5},{price=74,quantity=3},{price=15,quantity=0}}} end
+  ${section('local function onCommodityResults(itemID)', '\non("COMMODITY_SEARCH_RESULTS_UPDATED"')}
+  onCommodityResults(321)
+  local r=S.ahDecisions.depthSamples[1]
+  assert(not S.autoSearch and not S.commoditySnapshots[321] and #processed==0)
+  assert(r.floor==74 and r.floorQty==4 and r.nextPrice==90 and r.nextQty==5 and r.atOrBelowReference==9)
+  S.depthSamplePending={id=321,at=now}
+  slots(3);assert(count("target",321)==1)
+`));
+
 test('liquidity adds a bounded priority boost without starving older candidates', () => check(`
   function S.salesPolicy(id) if id==1 then return {rate=1,daily=100000} end end
   assert(S.candidatePriority({id=1,t=now})==2)

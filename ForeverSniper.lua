@@ -4242,8 +4242,7 @@ local function processBrowseRows(rows, added, source)
                     if price > dealLinePx then
                         S.noteAHDecision("discovery",price<=sell and "above AH ceiling at or below NPC payout" or "above AH ceiling",
                             key,nil,dealLinePx,price,med,qty)
-                        -- Screen rejected floors without buying them or spending a
-                        -- detail-search slot. Reference-price resale is optimistic.
+                        -- Reference-price resale is optimistic until checked against live depth.
                         local proceeds=math.floor(med*(1-(cfg.cut or 0.05)))
                         if qty>0 and price<proceeds then
                             local net=proceeds-price-(depositPerUnit(key,true) or math.ceil(price*0.05))
@@ -4254,6 +4253,7 @@ local function processBrowseRows(rows, added, source)
                                 if not ex or t-ex.at>=60 then
                                     stats.aboveCapExample={at=t,id=key,floor=price,ceiling=dealLinePx,reference=med,
                                         source=refSource,net=net,npcNet=sell-price}
+                                    S.depthSamplePending=stats.aboveCapExample
                                 end
                             end
                         end
@@ -4514,6 +4514,32 @@ do
     end
 end
 
+function S.finishDepthSample(owner, snapshot, outcome)
+    local ex=owner.sample
+    local row={id=ex.id,at=time(),observedAt=ex.at,ask=ex.floor,reference=ex.reference,source=ex.source,
+        ceiling=ex.ceiling,outcome=outcome}
+    if snapshot then
+        local floor, nextPrice
+        local sizes={}
+        row.atOrBelowReference=0
+        for _,tier in ipairs(snapshot.tiers) do
+            local p,q=tier.price,tier.quantity
+            if q>0 then
+                sizes[p]=(sizes[p] or 0)+q
+                if not floor or p<floor then nextPrice,floor=floor,p
+                elseif p>floor and (not nextPrice or p<nextPrice) then nextPrice=p end
+                if p<=ex.reference then row.atOrBelowReference=row.atOrBelowReference+q end
+            end
+        end
+        row.floor,row.floorQty=floor,floor and sizes[floor]
+        row.nextPrice,row.nextQty=nextPrice,nextPrice and sizes[nextPrice]
+        row.outcome=floor and "complete" or "no purchasable units"
+    end
+    local stats=S.ahDecisions
+    stats.depthSamples=stats.depthSamples or {}
+    push(stats.depthSamples,8,row)
+end
+
 local function sweepQuery()
     if S.manualSnapshotUntil and GetTime() >= S.manualSnapshotUntil then
         S.manualSnapshotUntil = nil
@@ -4529,6 +4555,7 @@ local function sweepQuery()
         local owner = S[field]
         if owner and GetTime() - owner.t >= 10 then
             S[field] = nil
+            if owner.sample then S.finishDepthSample(owner,nil,"timeout") end
             S.sweepStats.timeouts = (S.sweepStats.timeouts or 0) + 1
             recordGate("search", "timed out", owner.id)
         end
@@ -4680,6 +4707,15 @@ local function sweepQuery()
     if sweepCount % 4 == 1 then watchKey, watchID, watchRule = nextWatchKey() end
     if targetSlot and C_AuctionHouse.SendSearchQuery then
         local key, id, w = watchKey, watchID, watchRule
+        local sample=S.depthSamplePending
+        if sample and not key and not cfg.targeted and not S.deepScan and not S.manualSnapshotUntil
+            and time()-sample.at<=60 and GetTime()>=(S.depthSampleAfter or 0)
+            and queryRequestCount()<45 and not db.blacklist[sample.id] and commodityFor(sample.id)==true then
+            S.depthSamplePending,S.depthSampleAfter=nil,GetTime()+120
+            local owner={id=sample.id,sample=sample,forceSearch=true}
+            if not sendTargetSearch("autoSearch",owner) then S.finishDepthSample(owner,nil,"request failed") end
+            return
+        end
         if not key and S.startBatch() then return end
         local target = not key and nextAutoTarget(targetedPool, cfg.targeted and 0 or nil) or nil
         if target then id = target.id end
@@ -4973,6 +5009,7 @@ end
 local stopRelisting -- forward: defined with the batch-relist block below
 
 local function stopSweeping()
+    S.depthSamplePending=nil
     S.routineSince=GetTime()
     S.remainderRetry = nil
     observeQueryPressure(false)
@@ -5879,6 +5916,15 @@ local function onCommodityResults(itemID)
     itemID = num(itemID)
     if not itemID or itemID < 1 or itemID % 1 ~= 0 then return end
     S.wakeSweep()
+    local probe=S.autoSearch
+    if probe and probe.sample and probe.id==itemID then
+        local snapshot,reason=readCommodityTiers(itemID)
+        -- A sample gets one ordinary slot, never a pagination chain. Partial
+        -- results cannot establish the floor or the absence of competitors.
+        S.autoSearch=nil
+        S.finishDepthSample(probe,snapshot,reason or "unknown")
+        return
+    end
     local waiting = S.liveCandidates and S.liveCandidates[itemID]
     if waiting and waiting.forceSearch and not (S.liveCandidate and S.liveCandidate.id == itemID
         or S.watchSearch and S.watchSearch.id == itemID or S.autoSearch and S.autoSearch.id == itemID) then
@@ -6820,6 +6866,12 @@ SlashCmdList.FOREVERSNIPER = function(msg)
         local ah=S.ahDecisions or db.ahDecisions
         if ah then
             local ex=ah.aboveCapExample
+            for _,r in ipairs(ah.depthSamples or {}) do
+                printf("Depth sample %d (%s): ask %dc, reference %.0fc; live floor %s, next %s; units at/below reference: %s.",
+                    r.id,r.outcome,r.ask,r.reference,r.floor and (r.floor.."c x"..r.floorQty) or "unknown",
+                    r.nextPrice and (r.nextPrice.."c x"..r.nextQty) or (r.floor and "none" or "unknown"),
+                    tostring(r.atOrBelowReference or "unknown"))
+            end
             printf("Above-ceiling observations with positive one-unit reference margin and qualifying sales: %d (not validated offers).",ah.aboveCapPotential or 0)
             if ex then printf("Example item %d: floor %dc, ceiling %dc, reference %.0fc (%s), net %.0fc after cut/deposit, NPC net %.0fc.",
                 ex.id,ex.floor,ex.ceiling,ex.reference,ex.source or "unknown source",ex.net,ex.npcNet) end
