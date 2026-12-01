@@ -22,7 +22,7 @@ local function GetMoney() return 1000000 end
 local function countKeys(t) local n=0 for _ in pairs(t) do n=n+1 end return n end
 local function sampleCount(s) return math.floor(#s/2) end
 local function serverHour() return 12 end
-local function vendorOf() return 0 end
+${section('local vendorOf\n', '\n-- DEPOSIT PER UNIT')}
 local function rebuildWatch() end
 local function noteStack() end
 local function trackSold() end
@@ -63,6 +63,7 @@ const production = history + merge
   + fs.readFileSync(new URL('../DepthOptimizer.lua', import.meta.url), 'utf8')
   + section('local COMMODITY_SNAPSHOT_AGE', 'local function prepareCommodityDeal')
   + section('function S.purchaseBudget()', 'local function purchaseAPIAvailable()')
+  + section('function S.chooseExit(', '\nlocal function finishPurchase(')
   + section('local function recordGate(', '\n-- The scan ')
   + section('local function processBrowseRows(', '\ndo\n    function S.failBatch')
   + section('local function onCommodityResults(', '\non("COMMODITY_PRICE_UPDATED"');
@@ -79,9 +80,10 @@ local function complete(low,qty,high,competition)
   handlers.COMMODITY_SEARCH_RESULTS_UPDATED(123)
 end
 `;
-function check(body) { run(setup + production + helpers + body); }
+const covered = `cfg.sales=false; ForeverSniperTSM.sales=function() return {daily=100} end\n`;
+function check(body) { run(setup + `ForeverSniperTSM={reference=function() end}\n` + covered + production + helpers + body); }
 
-function tsmCheck(body) { run(setup + fixture + provider + production + helpers + tsmHelpers + body); }
+function tsmCheck(body) { run(setup + fixture + provider + covered + production + helpers + tsmHelpers + body); }
 
 function salesCheck(body) { run(setup + fixture + salesEnvironment + provider + production + helpers + tsmHelpers + salesAPI + body); }
 
@@ -94,10 +96,146 @@ test('sale averages cap existing references but cannot bootstrap regional-only p
 });
 
 test('sales data reaches live-tier admission and conservative profit estimates', () => salesCheck(`
-  salesFeed(); market(); values.dbregionsoldperday=nil
+  salesFeed(); market(); cfg.sales=false
   observe(6000,10); assert(S.liveCandidates[123] and #admitted==0)
   complete(6000,10,10000,10)
   assert(#admitted==1 and admitted[1].sweep.verified and admitted[1].sweep.profit==25480)
+`));
+
+test('one 16c ore among 600 expensive units is not a dump and cannot bypass overhang', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false
+  observe(16,601); assert(S.liveCandidates[123].kind=='market')
+  complete(16,1,8000,600)
+  assert(#admitted==0 and S.ahDecisions.counts['validation: overhang']==1)
+  observe(16,501); complete(16,1,8000,500)
+  assert(#admitted==1 and admitted[1].sweep.kind=='market' and admitted[1].sweep.units==1)
+`));
+
+test('only complete, non-owned bulk units at the discount qualify for the dump exception', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false; observe(16,700)
+  rows={{itemID=123,unitPrice=16,quantity=100,numOwnerItems=1},{itemID=123,unitPrice=8000,quantity=600}}
+  handlers.COMMODITY_SEARCH_RESULTS_UPDATED(123)
+  assert(#admitted==0)
+  observe(16,700); complete(16,100,8000,600)
+  assert(#admitted==1 and admitted[1].sweep.kind=='dump' and admitted[1].sweep.units==100)
+  assert(db.ahDecisions.counts['validation: selected dump']==1)
+`));
+
+test('a weakly discounted large prefix cannot borrow a one-unit floor discount', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false; observe(16,700)
+  rows={{itemID=123,unitPrice=16,quantity=1},{itemID=123,unitPrice=6000,quantity=99},
+    {itemID=123,unitPrice=8000,quantity=600}}
+  handlers.COMMODITY_SEARCH_RESULTS_UPDATED(123)
+  assert(#admitted==0 and db.ahDecisions.counts['validation: overhang']==1)
+`));
+
+test('only the verified NPC exit can queue and alert without reported AH volume', () => salesCheck(`
+  salesFeed(); market(); values.dbregionsoldperday=nil
+  vendorOf=function() return 9000 end
+  observe(100,10)
+  assert(S.liveCandidates[123].kind=='vendor' and #admitted==0 and #db.alerts==0)
+  complete(100,10,9000,20)
+  assert(#admitted==1 and admitted[1].sweep.units==10 and admitted[1].sweep.profit==89000)
+`));
+
+test('a cold vendor table learns the unit payout during discovery and retains the vendor exit over an AH flip', () => salesCheck(`
+  salesFeed(); market()
+  Enum.TooltipDataLineType={SellPrice=11}
+  C_TooltipInfo={GetItemByID=function(id)
+    return {id=id,lines={{type=2,price=50000},{type=11,price=1000}}}
+  end}
+  observe(100,10)
+  assert(db.vendorVerified['123']==1000 and S.liveCandidates[123].kind=='vendor')
+  complete(100,10,1000,30)
+  assert(#admitted==1 and admitted[1].sweep.kind=='vendor' and admitted[1].sweep.profit==9000)
+  assert(admitted[1].sweep.kind=='vendor','same-priced competing stock cannot beat NPC after fees')
+`));
+
+test('overlap produces a single AH recommendation when a larger eligible lot beats the NPC position', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false; db.vendorVerified={['123']=1000}
+  observe(100,10)
+  rows={{itemID=123,unitPrice=100,quantity=10},{itemID=123,unitPrice=1200,quantity=5},{itemID=123,unitPrice=8000,quantity=4}}
+  handlers.COMMODITY_SEARCH_RESULTS_UPDATED(123)
+  local sweep=admitted[1].sweep
+  assert(#admitted==1 and sweep.kind=='market' and sweep.line==1200 and sweep.units==15 and sweep.cost==7000)
+  assert(sweep.exitComparison.npcUnits==10 and sweep.exitComparison.npc==9000 and sweep.exitComparison.net==sweep.profit)
+`));
+
+test('ambiguous, foreign, fractional and missing tooltip values do not qualify a vendor flip', () => check(`
+  Enum={TooltipDataLineType={SellPrice=11}}
+  for _,tip in ipairs({{id=456,lines={{type=11,price=1000}}},{lines={{type=3,price=1000}}},
+    {lines={{type=11,price=10.5}}},{lines={{type=11}}}}) do
+    now=now+61; C_TooltipInfo={GetItemByID=function() return tip end}
+    observe(100,10); assert(not db.vendorVerified and not S.liveCandidates)
+  end
+`));
+
+test('one copper total vendor profit is admitted despite legacy 50s and AH floors, break-even is not', () => check(`
+  cfg.vendorMin=5000; cfg.profit=100000; cfg.tsm=false
+  db.vendorVerified={['123']=101}
+  observe(101,1); assert(not S.liveCandidates and #admitted==0)
+  observe(100,1); complete(100,1,101,7)
+  assert(#admitted==1 and admitted[1].sweep.kind=='vendor' and admitted[1].sweep.profit==1)
+`));
+
+test('300c NPC payout does not raise a 210c AH ceiling; a 299c listing remains vendor eligible', () => salesCheck(`
+  salesFeed(); market(); values.dbmarket=300; values.dbregionsaleavg=300
+  db.vendorVerified={['123']=300}
+  observe(300,12)
+  assert(not S.liveCandidates and not db.ahDecisions.counts['admission: profit'])
+  local key='discovery: above AH ceiling at or below NPC payout'
+  local e=db.ahDecisions.examples[key]
+  assert(e.floor==300 and e.reference==300 and e.ceiling==210 and e.units==1 and e.reportedQty==12)
+  assert(e.cut==15 and e.deposit==2 and e.net==-17 and e.basis=='one-unit illustration')
+  observe(299,1)
+  assert(S.liveCandidates[123].kind=='vendor' and not S.liveCandidates[123].ahExit)
+  assert(db.ahDecisions.counts[key]==2 and db.ahDecisions.examples[key]==e)
+  complete(299,1,300,20); assert(admitted[1].sweep.profit==1)
+`));
+
+test('a discount inside the AH ceiling still qualifies independently of the NPC payout', () => salesCheck(`
+  salesFeed(); market(); values.dbmarket=300; values.dbregionsaleavg=300; cfg.sales=false; cfg.profit=1
+  db.vendorVerified={['123']=100}
+  observe(200,1); assert(S.liveCandidates[123].kind=='market' and S.liveCandidates[123].line==210)
+  complete(200,1,300,1); assert(admitted[1].sweep.kind=='market' and admitted[1].sweep.profit==82)
+`));
+
+test('positive-margin above-cap observations remain diagnostic and require qualifying demand', () => salesCheck(`
+  salesFeed(); market(); values.dbmarket=300; values.dbregionsaleavg=300
+  observe(240,15); observe(240,15)
+  assert(not S.liveCandidates and #admitted==0 and db.ahDecisions.aboveCapPotential==2)
+  local e=db.ahDecisions.aboveCapExample
+  assert(e.id==123 and e.floor==240 and e.ceiling==210 and e.reference==300 and e.net==43)
+  now=now+61; values.dbregionsoldperday=nil; observe(240,15)
+  assert(not S.liveCandidates and db.ahDecisions.aboveCapPotential==2)
+`));
+
+test('profit rejection examples distinguish the optimistic summary gate from actual complete-tier economics', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false; cfg.profit=150
+  values.dbmarket=300; values.dbregionsaleavg=300
+  observe(200,1)
+  local admission=db.ahDecisions.examples['admission: profit']
+  assert(admission.basis=='summary estimate' and admission.gateNet==85 and admission.net==83)
+  observe(200,50);complete(200,1,225,49)
+  local live=db.ahDecisions.examples['validation: profit']
+  assert(live.basis=='complete tiers' and live.units==1 and live.floor==200 and live.ceiling==210)
+  assert(live.reference==300 and live.resale==224 and live.cut==12 and live.deposit==2 and live.net==10)
+  assert(not live.reportedQty and not live.gateNet)
+`));
+
+test('merchant updates learn newly sold stack payouts per unit without waiting to reopen', () => check(`
+  local callback
+  C_Timer={After=function(_,fn) assert(not callback);callback=fn end}
+  GetNumBuybackItems=function() return 0 end
+  GetBuybackItemLink=function() return 'item:123' end
+  GetBuybackItemInfo=function() return 'cloth',0,900,3 end
+  ${section('-- merchant learner:', '\n-- options panel:')}
+  function S.vendorVisit() end
+  handlers.MERCHANT_SHOW(); callback(); callback=nil
+  assert(vendorOf(123)==0)
+  GetNumBuybackItems=function() return 1 end
+  handlers.MERCHANT_UPDATE(); handlers.MERCHANT_UPDATE(); callback()
+  assert(vendorOf(123)==300)
 `));
 
 test('wrong-item cheap API tiers cannot admit deals or teach automatic price history', () => salesCheck(`
@@ -153,7 +291,7 @@ test('mature local history caps TSM while missing, stale or disabled TSM preserv
     observe(7500,20); assert(not S.liveCandidates)`);
   for (const action of ['TSM_API=nil','market(now-43201)','cfg.tsm=false; market()']) {
     tsmCheck(`seed(); ${action}; assert(S.marketReference(123)==10000)
-      observe(6500,20); assert(S.liveCandidates[123])`);
+      observe(6500,20); assert(${action.includes('cfg.tsm=false') ? 'not S.liveCandidates' : 'S.liveCandidates[123]'})`);
   }
 });
 
@@ -182,6 +320,31 @@ test('the first full snapshot also queues TSM candidates before learning its own
   complete(6500,10,10000,10); assert(#admitted==1 and admitted[1].sweep.verified)
 `));
 
+for (const [label,price,cheap,expensive,outcome] of [
+  ['16c under the 100c reference floor',16,1,20,'market'],
+  ['100 discounted units plus 600 expensive competitors',16,100,600,'dump'],
+  ['one discounted unit plus 600 expensive competitors',16,1,600,null],
+]) test(`zero-based snapshot and browse agree: ${label}`, () => tsmCheck(`
+  market(); cfg.quiet=true; cfg.profit=1; db.watch={}; S.scansDone=0; S.scanning=true
+  S.browseRecorded=19; db.shape={}; local seen={}
+  local function err(_,msg) error(msg) end
+  local function after() end
+  local function dbg() end
+  function S.resumeDeferredDeepScan() end
+  C_AuctionHouse.GetNumReplicateItems=function() return 2 end
+  C_AuctionHouse.GetReplicateItemInfo=function(i)
+    assert(i==0 or i==1,'replicate index outside 0..N-1'); seen[i]=(seen[i] or 0)+1
+    local n=i==0 and ${cheap} or ${expensive}
+    return nil,nil,n,nil,nil,nil,nil,nil,nil,n*(i==0 and ${price} or 10000),nil,nil,nil,nil,nil,nil,123,true
+  end
+  ${section('local function completeScan(', '\n-- Scan engine,')}
+  completeScan('parity')
+  assert(seen[0]==1 and seen[1]==1 and S.browseRecorded==19)
+  assert(S.scansDone==1 and S.liveCandidates[123] and #admitted==0)
+  complete(${price},${cheap},10000,${expensive})
+  ${outcome ? `assert(#admitted==1 and admitted[1].sweep.kind=='${outcome}' and admitted[1].sweep.units==${cheap})` : `assert(#admitted==0 and db.ahDecisions.counts['validation: overhang']==1)`}
+`));
+
 test('TSM commands inspect a reference and preserve an explicit local-only choice', () => tsmCheck(`
   market()
   local function command(rest)
@@ -193,6 +356,19 @@ test('TSM commands inspect a reference and preserve an explicit local-only choic
   command('off'); assert(cfg.tsm==false and S.marketReference(123)==nil)
   command('bad'); assert(cfg.tsm==false)
   command('on'); assert(S.marketReference(123)==10000)
+`));
+
+test('a full snapshot resolves a name watch by item ID without a link and keeps browse pagination', () => run(
+  setup.replace('local watchByID={}', `local watchByID,watchByName={}, {cloth={maxPrice=200}}
+    local function strlower(s) return s:lower() end
+    local function anyGetItemInfo(id) assert(id==123); return 'Cloth' end
+    ${section('local nameByKey =', '\n-- Alert UI')}
+    local function watchMaxFor(id,w) return w.maxPrice end`)
+    + `ForeverSniperTSM={reference=function() end}\n` + covered + production + helpers + `
+    db.watch={['n:cloth']=watchByName.cloth}; S.browseRecorded=7
+    S.processSnapshotRows({{itemKey={itemID=123},minPrice=100,totalQuantity=1}})
+    assert(db.watch['123'] and not db.watch['n:cloth'] and S.liveCandidates[123].kind=='watch')
+    assert(S.browseRecorded==7 and not db.book[123])
 `));
 
 test('every deep-scan page evaluates new rows before learning and still needs live tiers', () => tsmCheck(`

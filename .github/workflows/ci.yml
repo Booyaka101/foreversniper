@@ -39,5 +39,8 @@ jobs:
       - name: wow-addon-sim
         run: |
           git clone https://github.com/Booyaka101/wow-addon-sim /tmp/sim
-          cd /tmp/sim && npm install --no-save
+          cd /tmp/sim
+          git checkout --detach ff90d5db25b60ef3c8459d29ace58e9a2efe5701
+          npm install --no-save
           node wow-addon-sim.mjs $GITHUB_WORKSPACE --strict
+          node wow-addon-sim.mjs $GITHUB_WORKSPACE --strict --scenario ah

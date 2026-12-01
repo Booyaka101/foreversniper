@@ -44,6 +44,8 @@ local function commodityFor() return true end
 local function requestItemLoad() end
 local function offerKind(_,_,kind) return kind end
 local function depositPerUnit() return deposit end
+local payout=100
+local function vendorOf() return payout end
 local function printf() end
 local function err() end
 local function fmtMoney(v) return tostring(v) end
@@ -84,7 +86,7 @@ const production = optimizer
   + section('function S.noteRevisit(', '\nS.autoChecked =')
   + section('local COMMODITY_SNAPSHOT_AGE', 'local function prepareCommodityDeal')
   + section('function S.purchaseBudget()', 'local function purchaseAPIAvailable()')
-  + section('local function finishPurchase(p, source)', '\nmarkDealGone =')
+  + section('-- One-shot quantities,', '\nmarkDealGone =')
   + section('quickBuy = function(r)', '\n-- KEY BINDINGS:')
   + section('local function onCommodityResults(itemID)', '\non("COMMODITY_PRICE_UPDATED"')
   + section('on("COMMODITY_PRICE_UPDATED", function', '\n-- merchant learner:');
@@ -94,7 +96,7 @@ local function offer()
     quickBuy({itemID=123,line=10,units=10,cost=100,market2=100,kind="market",t=100})
 end
 `;
-function check(body) { run(setup + production + prepared + body); }
+function check(body) { run(setup + `cfg.sales=false; ForeverSniperTSM={sales=function() return {daily=100} end}\n` + production + prepared + body); }
 
 function salesCheck(body) {
   run(setup + fixture.replace(/\bcalls\b/g, 'apiCalls') + salesEnvironment + provider
@@ -494,7 +496,7 @@ test('known low sale rate or daily volume rejects market and dump positions', ()
     'values.dbregionsoldperday=0', 'values.dbregionsoldperday=9.999',
   ]) salesCheck(`salesFeed(); ${change}
     local terms,reason=S.optimizedCommodityTerms(123,10,100,'${kind}',snapshot({{price=10,quantity=1}}))
-    assert(not terms and reason=='liquidity')`);
+    assert(not terms and reason==(${change.includes('soldperday=0') ? "'salesvolume'" : "'liquidity'"}))`);
 });
 
 test('daily volume bounds inventory, owned auctions and pending exposure', () => salesCheck(`
@@ -525,19 +527,113 @@ test('volume caps require fresh readable stock with the manual cap off', () => {
   `);
 });
 
-test('unknown, stale or disabled sales preserve existing fallback', () => {
-  for (const action of ['', 'salesFeed(now-172801)', 'cfg.sales=false; salesFeed()', 'cfg.tsm=false; salesFeed()']) {
-    salesCheck(`${action}; values.dbregionsalerate=0
-      local terms=S.optimizedCommodityTerms(123,10,100,'market',snapshot({{price=10,quantity=10}}))
-      assert(terms and S.salesSummary(123):find('unknown'))`);
+test('missing, stale, zero or unavailable volume blocks every AH exit regardless of optional checks', () => {
+  for (const action of ['', 'salesFeed(now-172801)', 'salesFeed(); values.dbregionsoldperday=nil',
+    'cfg.sales=false; salesFeed(); values.dbregionsoldperday=0', 'cfg.tsm=false; salesFeed()']) {
+    salesCheck(`${action}
+      for _,kind in ipairs({'watch','market','dump'}) do
+        local terms,reason=S.optimizedCommodityTerms(123,10,100,kind,snapshot({{price=10,quantity=10}}))
+        assert(not terms and reason=='salesvolume')
+      end
+      assert(S.optimizedCommodityTerms(123,10,100,'vendor',snapshot({{price=10,quantity=10}})))`);
   }
 });
 
-test('vendor and absolute watch purchases are exempt from market sales policy', () => salesCheck(`
-  salesFeed(); values.dbregionsalerate=0; values.dbregionsoldperday=0
+test('vendor and watch deals with positive sales still work', () => salesCheck(`
+  salesFeed()
   local wall=snapshot({{price=10,quantity=10}})
   assert(S.optimizedCommodityTerms(123,10,100,'vendor',wall))
   assert(S.optimizedCommodityTerms(123,10,nil,'watch',wall))
+`));
+
+test('old vendor labels without verified profit are hidden and cannot start a purchase', () => salesCheck(`
+  payout=0; salesFeed(); values.dbregionsoldperday=nil
+  S.deals={{id=123,t=now,line=10,unit=10,units=10,cost=100,profit=500,market=100,kind='vendor'}}
+  ${section('local function collectDealGroups(', '\nlocal function feedBestSkip()')}
+  assert(#collectDealGroups()==0)
+  snapshot({{price=10,quantity=10}})
+  feedBestBuy()
+  quickBuy({itemID=123,line=10,units=10,cost=100,market2=100,kind='vendor'})
+  assert(calls.start==0)
+`));
+
+test('a vendor quote can confirm without the regional feed', () => salesCheck(`
+  salesFeed(); snapshot({{price=10,quantity=10}})
+  quickBuy({itemID=123,line=10,units=10,cost=100,market2=100,kind='vendor'})
+  assert(calls.start==1); TSM_API=nil
+  handlers.COMMODITY_PRICE_UPDATED(10,100)
+  assert(calls.confirm==1 and db.unsettledPurchase)
+`));
+
+test('one copper merchant gain passes both Buy and quote even with the old saved floor', () => salesCheck(`
+  payout=101; cfg.vendorMin=5000; cfg.profit=50000; cfg.tsm=false
+  snapshot({{price=100,quantity=1}})
+  quickBuy({itemID=123,line=100,units=1,cost=100,market2=101,kind='vendor'})
+  assert(calls.start==1)
+  handlers.COMMODITY_PRICE_UPDATED(100,100)
+  assert(calls.confirm==1 and db.unsettledPurchase.total==100)
+`));
+
+test('automatic exit choice respects AH floor, returns one winner and expires comparison text', () => salesCheck(`
+  salesFeed(); function S.marketReference() return 250 end
+  cfg.minUnit=1
+  local candidate={kind='vendor',line=99,market=100,ahExit={kind='market',line=99,market=250}}
+  dealLine=function() return 99,0.7 end
+  local wall=snapshot({{price=200,quantity=20},{price=50,quantity=3}})
+  cfg.profit=10000;assert(S.chooseExit(123,candidate,wall).kind=='vendor')
+  cfg.profit=1;local winner=S.chooseExit(123,candidate,wall)
+  assert(winner.kind=='market' and winner.resale==199 and winner.profit==411)
+  local a=S.exitComparison(123,'market',3,150)
+  assert(a and a.npc==150 and a.net==411 and not S.exitComparison(123,'vendor',3,150))
+  now=now+21; assert(not S.exitComparison(123,'market',3,150))
+`));
+
+test('NPC wins for missing demand, missing reference, net below NPC, or an explicit prebuy check', () => {
+  for (const change of ['values.dbregionsoldperday=nil','reference=101','candidate.prebuy={}','reference=nil']) salesCheck(`
+    salesFeed(); local reference=250; function S.marketReference() return reference end
+    cfg.minUnit=1; dealLine=function() return 99 end
+    local candidate={kind='vendor',line=99,market=100,ahExit={kind='market',line=99,market=250}}
+    local wall=snapshot({{price=50,quantity=3},{price=200,quantity=20}})
+    ${change}
+    assert(S.chooseExit(123,candidate,wall).kind=='vendor')
+  `);
+});
+
+test('a vendor quote rechecks the NPC payout and the actual quoted margin', () => salesCheck(`
+  cfg.vendorMin=100; snapshot({{price=10,quantity=10}})
+  quickBuy({itemID=123,line=10,units=10,cost=100,market2=100,kind='vendor'})
+  assert(calls.start==1); payout=10; rows[1].unitPrice=8
+  handlers.COMMODITY_PRICE_UPDATED(10,100)
+  assert(calls.confirm==0 and not db.unsettledPurchase)
+`));
+
+test('one Buy requests the selected AH quantity and settlement never creates an NPC mark', () => salesCheck(`
+  salesFeed(); local ref=1000
+  function S.marketReference() return ref end
+  dealLine=function() return 500,0.7 end; cfg.minUnit=1
+  local c={kind='vendor',line=99,market=100,ahExit={kind='market',line=500,market=1000}}
+  local wall=snapshot({{price=50,quantity=2},{price=150,quantity=3},{price=900,quantity=1}})
+  local selected=S.chooseExit(123,c,wall)
+  assert(selected.kind=='market' and selected.units==5 and selected.cost==550 and selected.line==150)
+  assert(calls.start==0)
+  quickBuy({itemID=123,line=selected.line,units=selected.units,cost=selected.cost,
+      market2=selected.resale,kind=selected.kind})
+  assert(calls.start==1 and calls.startArgs[2]==5)
+  handlers.COMMODITY_PRICE_UPDATED(110,550);assert(calls.confirm==1)
+  handlers.COMMODITY_PURCHASE_SUCCEEDED()
+  assert(db.purchases[1].kind=='market' and not db.vendorLots)
+`));
+
+test('equal net picks NPC; unaffordable larger AH wall cannot displace the vendor lot', () => salesCheck(`
+  salesFeed(); cfg.minUnit=1; cfg.cut=0; deposit=0
+  function S.marketReference() return 500 end
+  dealLine=function() return 400 end
+  local c={kind='vendor',line=99,market=100,ahExit={kind='market',line=400,market=500}}
+  local wall=snapshot({{price=50,quantity=2},{price=101,quantity=50}})
+  cfg.maxSpend=100
+  local selected=S.chooseExit(123,c,wall)
+  assert(wall.exitComparison.net==wall.exitComparison.npc)
+  assert(selected.kind=='vendor' and selected.units==2)
 `));
 
 test('guarded Buy rechecks liquidity instead of trusting displayed offers', () => salesCheck(`
@@ -664,7 +760,7 @@ test('one wrong-item tier discards the whole wall instead of selecting a cheap p
 const commands = section('    elseif cmd == "keep" then', '\n    elseif cmd == "thresh" then')
   .replace('elseif cmd', 'if cmd');
 function commandCheck(body) {
-  run(setup + section('local function parseMoney(text)', '\n-- Timers:') + `
+  run(setup + section('-- One-shot quantities,', '\nlocal function finishPurchase') + section('local function parseMoney(text)', '\n-- Timers:') + `
     local function refreshDealPresentation() end
     function S.requestSellingOwned() end
     local function command(cmd,rest)
@@ -674,6 +770,37 @@ function commandCheck(body) {
     ${body}
   `);
 }
+
+test('only live server-confirmed vendor purchases create one-shot merchant marks', () => check(`
+  for _,v in ipairs({{'market','server confirmed'},{'vendor','user reconciled'},{'vendor','server confirmed'}}) do
+    local p={deal={id=123},units=3,total=300,maxUnit=100,confirmed=true,kind=v[1]}
+    db.unsettledPurchase=p
+    finishPurchase(p,v[2]);finishPurchase(p,v[2])
+    if v[1]=='vendor' and v[2]=='server confirmed' then
+      assert(db.vendorLots['123'].invoices['3:300']==1 and db.vendorLots['123'].ready==0)
+    else assert(not db.vendorLots) end
+  end
+`));
+
+test('a displayed dump that shrinks below 100 units loses the competition exception on Buy', () => salesCheck(`
+  salesFeed(); cfg.overhang=500
+  snapshot({{price=16,quantity=1},{price=8000,quantity=600}})
+  quickBuy({itemID=123,line=16,units=100,cost=1600,market2=5000,kind='dump'})
+  assert(calls.start==0 and not S.snipePending)
+`));
+
+test('AH diagnostic counters distinguish an exposure rejection and a vendor-winning overlap', () => salesCheck(`
+  salesFeed(); cfg.minUnit=1; values.dbregionsoldperday=10
+  function S.marketReference() return 250 end
+  local wall=snapshot({{price=50,quantity=2},{price=200,quantity=5}})
+  S.chooseExit(123,{kind='market',line=50,market=250},wall)
+  assert(db.ahDecisions.counts['validation: daily volume exposure limit']==1)
+  values.dbregionsoldperday=1000; now=now+31; S.sellingOwnedUpdated=now
+  dealLine=function() return 50 end
+  S.marketReference=function() return 101 end
+  local terms=S.chooseExit(123,{kind='vendor',market=100,line=99,ahExit={kind='market',line=50,market=250}},wall)
+  assert(terms.kind=='vendor' and db.ahDecisions.counts['overlap: NPC won']==1)
+`));
 
 test('reserve command supports setting, disabling, and rejecting invalid input', () => commandCheck(`
   command("keep","10g"); assert(cfg.keepGold==100000)

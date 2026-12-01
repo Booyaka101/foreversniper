@@ -106,10 +106,54 @@ end
 `;
 function check(code) { run(setup + production + helpers + code); }
 
+test('near-miss sample waits for readiness and consumes one ordinary slot; only diagnostic depth is stored', () => check(`
+  S.ahDecisions={}
+  S.depthSamplePending={id=321,at=now,floor=75,reference=100,ceiling=70}
+  ready=false; sweepQuery(); assert(#queries==0 and S.depthSamplePending)
+  ready=true; sweepQuery()
+  assert(count("target",321)==1 and S.autoSearch.sample and not S.liveCandidate)
+  local function readCommodityTiers() return {tiers={{price=110,quantity=2},{price=74,quantity=1},
+    {price=90,quantity=5},{price=74,quantity=3},{price=15,quantity=0}}} end
+  ${section('local function onCommodityResults(itemID)', '\non("COMMODITY_SEARCH_RESULTS_UPDATED"')}
+  onCommodityResults(321)
+  local r=S.ahDecisions.depthSamples[1]
+  assert(not S.autoSearch and not S.commoditySnapshots[321] and #processed==0)
+  assert(r.floor==74 and r.floorQty==4 and r.nextPrice==90 and r.nextQty==5 and r.atOrBelowReference==9)
+  S.depthSamplePending={id=321,at=now}
+  slots(3);assert(count("target",321)==1)
+`));
+
 test('liquidity adds a bounded priority boost without starving older candidates', () => check(`
   function S.salesPolicy(id) if id==1 then return {rate=1,daily=100000} end end
   assert(S.candidatePriority({id=1,t=now})==2)
   assert(S.candidatePriority({id=2,t=now-8})>S.candidatePriority({id=1,t=now,profit=1000000000}))
+`));
+
+test('a manual snapshot waits for a ready slot, expires, and does not override a hard blocker', () => check(`
+  local started=0
+  requestReplicate=function() started=started+1; S.manualSnapshotUntil=nil; return true end
+  S.manualSnapshotUntil=now+30; ready=false; sweepQuery(); assert(started==0)
+  ready=true; sweepQuery(); assert(started==1 and #queries==0 and not S.manualSnapshotUntil)
+  S.manualSnapshotUntil=now; sweepQuery(); assert(started==1 and not S.manualSnapshotUntil)
+  complete(); now=now+2
+  requestReplicate=function() return nil,'snapshot request cooldown' end
+  S.manualSnapshotUntil=now+30; sweepQuery(); assert(not S.manualSnapshotUntil)
+`));
+
+test('only explicit snapshots may pass an expired focus window, with quote, prebuy, retry and ownership gates intact', () => check(`
+  ${section('local SCAN_COOLDOWN =', '\n-- scanner monitor:')}
+  C_AuctionHouse.GetNumReplicateItems=function() return 0 end
+  C_AuctionHouse.ReplicateItems=function() record("snapshot") end
+  focus={id=123}; S.dealFocus={deal=focus}
+  assert(not requestReplicate(true))
+  S.dealFocus.buyWindowUntil=now+5;assert(not requestReplicate(true))
+  now=now+5;assert(not requestReplicate())
+  cfg.prebuy=true; S.prebuyCheck={t=now-3,finished=true,completedAt=now-1};assert(not requestReplicate(true));S.prebuyCheck=nil
+  S.remainderRetry={expires=now+1};assert(not requestReplicate(true));S.remainderRetry=nil
+  db.unsettledPurchase={};assert(not requestReplicate(true));db.unsettledPurchase=nil
+  S.batchSearch={};assert(not requestReplicate(true));S.batchSearch=nil
+  ready=false;assert(not requestReplicate(true));ready=true
+  assert(requestReplicate(true) and count("snapshot")==1)
 `));
 
 test('hardware-origin remainder recovery forces a new search ahead of focus and discovery debt', () => check(`
@@ -604,6 +648,17 @@ test('batch revisit metrics exclude individual validation and do not invent a fi
   assert(S.sweepStats.batchRevisitTotal==3 and S.sweepStats.batchRevisitMax==3)
 `));
 
+test('routine-only measurements exclude crossing a deep scan but retain its wall-clock gap', () => batchCheck(`
+  db.book={[123]={s={100}}}
+  assert(S.startBatch()); S.readBatch()
+  now=102; assert(S.startBatch()); S.readBatch()
+  S.deepScan={idx=4,completed=3,started=102,rows=0}; now=180; deepNext()
+  now=181; assert(S.startBatch()); S.readBatch()
+  now=184; assert(S.startBatch()); S.readBatch()
+  local all=S.sweepStats.batchLanes.coverage; local clean=db.routineRevisits.coverage
+  assert(all.count==3 and all.max==79 and clean.count==2 and clean.total==5 and clean.max==3)
+`));
+
 test('complete batch absence or higher floor re-arms a same-price return, not unchanged rows', () => batchCheck(`
   db.book={[123]={s={100}}}
   local function reply(price)
@@ -742,6 +797,18 @@ test('manual owned queries must repay validation debt and obey the rolling reque
   local p=queryPacing(); p.requests={}
   for i=1,60 do p.requests[i]=now-59+i/100 end
   assert(not S.requestSellingOwned() and count('owned')==1)
+`));
+
+test('only stock maintenance may use a gap between deep pages', () => check(`
+  ${section('    local function queryOwned(', '\n    function S.lowOwnedSnapshot(')}
+  C_AuctionHouse.QueryOwnedAuctions=function() record('owned') end
+  S.deepScan={lastReq=now-2}; lastQueryAt=now-2
+  assert(not S.requestSellingOwned(nil,true))
+  S.deepScan.wantsPage=true
+  assert(not S.requestSellingOwned() and not S.requestSellingOwned(function() end,true))
+  ready=false; assert(not S.requestSellingOwned(nil,true))
+  ready=true; assert(S.requestSellingOwned(nil,true) and count('owned')==1)
+  assert(S.deepScan.wantsPage)
 `));
 
 test('batch replies use the shared candidate pipeline, never a tier snapshot', () => batchCheck(`
@@ -883,6 +950,25 @@ test('weighted category rotation spreads classes without changing their shares',
     previous=cat.classID
   end
   assert(counts[7]==6 and counts[0]==6 and counts[3]==4 and counts[8]==4)
+`));
+
+test('Forever discovery and deep scans cover live reagent and miscellaneous classes', () => run(
+  setup + 'local WOW_PROJECT_CAMELOT,WOW_PROJECT_ID=100,100\n' + production + `
+  local counts={}
+  for i=1,10 do local id=nextCategory().classID; counts[id]=(counts[id] or 0)+1 end
+  assert(counts[7]==3 and counts[0]==3 and counts[5]==2 and counts[15]==2)
+  assert(SCAN_CATEGORIES[3].classID==5 and SCAN_CATEGORIES[4].classID==15)
+`));
+
+test('a timed-out deep pass keeps its cutoff and rotates first class without claiming completion', () => check(`
+  startDeepScan(true); local first=S.deepScan
+  now=now+121; first.ticker.fn()
+  assert(not S.deepScan and not db.lastDeepScan)
+  startDeepScan(true); assert(S.deepScan.idx==2)
+  deepNext(); assert(S.deepScan.idx==3)
+  deepNext(); assert(S.deepScan.idx==4)
+  deepNext(); assert(S.deepScan.idx==1 and not db.lastDeepScan)
+  deepNext(); assert(not S.deepScan and db.lastDeepScan==now)
 `));
 
 test('discovery receives every fourth slot with automatic targets available', () => check(`

@@ -6,6 +6,15 @@ you can choose to buy. TradeSkillMaster is not required.
 
 ## Scan scheduling
 
+`/fsn scan` requests a full snapshot. If an item search or the shared throttle
+is busy, one manual request can wait up to 30 seconds for a ready slot. A
+focused deal keeps its five-second Buy window. After that window an explicit
+scan may proceed; background snapshots still yield to focus. Purchases,
+prebuy/retry windows, prepared sell forms, readiness and cooldowns take precedence.
+The full scan reads client indices `0..N-1`, groups changed items once, and
+uses the same discovery rules as browse before updating the price book. Only
+complete live item tiers can validate a purchase, including a bulk dump.
+
 Server-ready and result events wake the scanner without waiting for its fallback
 timer. Event bursts are coalesced and deferred, including synchronous cached
 replies. Routine queries retain one-second spacing. A newly detected batch bargain
@@ -366,7 +375,9 @@ appear when its first live results arrive, not necessarily in the first second.
 
 #### Regional sales and liquidity checks
 
-Fresh TSM Forever regional sales data can tighten market/dump flips:
+Every **AH resale** deal (market, dump or watch) requires a positive
+`DBRegionSoldPerDay` from a fresh TSM feed for the matching Forever region.
+A regional average price or sale rate alone does not qualify.
 
 - `DBRegionSaleAvg` only lowers an existing reference or resale estimate. Regional
   sales alone never create a discovery reference.
@@ -380,23 +391,86 @@ Fresh TSM Forever regional sales data can tighten market/dump flips:
 These configurable defaults are conservative policy choices, not proven optimum
 settings. Regional sale averages aggregate reported Accounting sales and purchases;
 they are not a promised exit price on your realm. Daily volume is not realm-specific
-or a guarantee of available buyers. Vendor and absolute-price watches are exempt
-from market sales policy, but retain existing budgets and manual stock controls.
+or a guarantee of available buyers. A vendor flip needs no AH buyer: its
+verified NPC sell value need only exceed the full purchase cost by **1 copper
+per lot**. Neither the AH profit setting nor any old saved vendor minimum applies.
+The quote is checked against that payout before confirmation. `/fsn vendor`
+shows the count of verified NPC payouts. Discovery learns from single-item
+native sell-price tooltips when available, and from actual merchant buybacks.
+
+**Independent ceilings and diagnostics.**
+The AH discovery ceiling uses only the resale reference and configured discount.
+A merchant payout never raises it; a below-vendor listing can qualify separately
+for a vendor exit. `/fsn why` and the saved trace reader include sampled AH
+ceiling/profit rejection arithmetic in copper. Ceiling misses illustrate one unit,
+summary estimates use reported volume (not guaranteed cheap stock), and live
+validation examples use the actual rejected tier prefix. One example per reason
+is retained and refreshed at most once a minute.
+
+`/fsn why` also counts above-ceiling observations that would have a positive
+one-unit margin at the reference price after cut and deposit, with qualifying
+regional sales. The example includes the reference source. It does not request
+tiers for every observation or change the ceiling. At most once every two
+minutes the ordinary scheduler may spend one monitoring slot on a recent
+commodity example. It yields to watches, candidate validation and shared AH
+readiness, and skips sampling at 45 or more requests in the rolling minute.
+`/fsn why` retains eight results: live floor and quantity, next distinct
+price and quantity, and total competing units at or below reference. Only
+complete results supply prices; partial replies and timeouts are inconclusive.
+These checks do not generate offers.
+`/fsn status` separates routine-only batch revisits from wall-clock revisits:
+the routine-only numbers exclude intervals crossing deep/full scans or stops.
+
+**Dump classification.** The complete commodity results must show at least 100 purchasable units in
+the selected lot, all priced at or below 40% of its reference, in a crowded
+market. Smaller lots use the ordinary competition limit. `/fsn why` reports
+AH candidate outcomes, including admission and validation rejections and
+comparisons that selected the NPC exit. Counts include repeated checks and
+reflect the optimizer's final reason when it rejects all eligible prefixes.
+The most recent session's counters are readable after `/reload` with
+`node tools/purchase-trace.mjs`.
+
+**Automatic exit choice.** When discovery finds both a vendor flip and an AH
+flip, one complete search prices both. The NPC lot includes units below the
+verified merchant payout. The AH optimizer can select a different quantity
+within its own ceiling and demand, stock, budget and profit limits. The higher
+total net wins; an exact tie goes to the guaranteed NPC payout. The comparison
+is available in deal chat and on feed hover when both exits qualify. Buy requests
+only the displayed winner. A server-confirmed NPC buy creates a merchant mark;
+an AH buy does not. AH net is an estimate after cut and deposit, not a promised sale.
+
+**One-time merchant sales.** New server-confirmed VENDOR purchases mark only the
+quantity bought. Existing holdings, older purchase history, AH resale purchases
+and manually reconciled buys do not create marks. Collect auction mail normally.
+When the addon observes a matching buyer invoice (item, quantity and total)
+disappear and the units arrive in your bags, it releases those units for sale.
+If the client does not expose matching mail data, collect **all** reserved
+purchases of that item first, then acknowledge with `/fsn received ITEMID`.
+
+Opening a merchant sells up to the released quantity. For a mixed stack, keep
+one regular backpack slot free so the addon can split and verify the smaller
+stack. Identical items are fungible: quantities, not specific physical units,
+are tracked. Observed bag-count decreases reduce the allowance. Sale attempts
+consume their allowance before submission; an uncertain result is not retried
+as a second sale. `/fsn vendor` lists pending/ready counts. `/fsn vendor forget ID`
+clears one item's pending and ready units without selling anything. `/fsn vendor off`
+clears all marks; `/fsn vendor on` tracks new purchases only.
+Wallet, reserve, manual stock limits and price ceilings still apply.
 
 Sales metadata must be observed for the matching `Forever-<region>` or
 `Forever-HC-<region>` feed, no more than 48 hours old and not future-dated.
-Missing/stale/unobserved data remains explicitly unknown and retains existing
-fallback. Public API queries preserve fractional rates/volume and known zeroes.
+Missing, stale, unobserved or zero sales volume hides AH resale offers and blocks buying them.
+Public API queries preserve fractional rates/volume and known zeroes.
 Known volume requires fresh readable owned-auction stock, even without manual
 stock caps. Complete-tier, Buy and quote-time guards remain authoritative.
 
 - `/fsn sales <itemID>`: inspect coverage, values and liquidity policy.
-- `/fsn sales on` / `/fsn sales off`: enable or disable sales checks (default on).
+- `/fsn sales on` / `/fsn sales off`: toggle the extra rate and exposure limits (default on). Positive volume is always required for AH resale.
 - `/fsn sales rate 5`: set the minimum known rate to 5%.
 - `/fsn sales share 10`: cap known exposure at 10% of regional daily/AH volume.
 
 Rate/share accept percentages greater than zero and at most 100. `/fsn tsm off`
-also disables sales checks. Tooltips show sales values or why coverage is unknown.
+blocks AH resale deals because regional volume cannot be verified. Tooltips show sales values or why coverage is unknown.
 Fresh rate/volume adds at most two seconds of candidate priority; aging still wins.
 The addon does not import TSM operations, write its data or increase AH request rates.
 

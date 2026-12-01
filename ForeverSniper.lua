@@ -50,7 +50,6 @@ local DEFAULTS = {
     avoidBrowse = true, -- auto-switch the AH off the Browse tab so sweeps run
     undercut  = true,    -- guard your listings: alert when the market undercuts you
     tolerance = 5,       -- snipe quote tolerance %: live total vs snapshot, abort past it
-    vendorMin = 5000,    -- vendor flips need this much total estimated profit (50s)
 }
 
 ForeverSniperDB = ForeverSniperDB or {}
@@ -72,14 +71,13 @@ end
 -- one-time retune: installs from the retail-scale era keep their old gates
 -- (10s unit floor, 1g profit) which silence a classic economy entirely.
 -- Market-tuned for the Forever beta: 1s unit floor, 10s profit floor, 5%
--- snipe tolerance, 50s vendor-flip floor.
+-- snipe tolerance.
 if not db.tunedClassic then
     db.tunedClassic = true
     db.config.minUnit = 100      -- 1s: the 12-20s tier markets qualify
     db.config.profit = 1000      -- 10s: real floor, not off - junk stays out
     db.config.threshold = 0.50
     db.config.tolerance = 5
-    db.config.vendorMin = 5000
     print("|cffff7d0aForever Sniper|r: retuned for the classic economy - 1s unit floor, 10s profit floor, 5% snipe tolerance. /fsn options to adjust.")
 end
 local cfg = db.config
@@ -553,10 +551,37 @@ end
 -- really pays for items you sell it lands in the buyback list) and from
 -- native "Sell Price" tooltips as you browse. Unlearned items read 0: no
 -- flips, no floods.
-local function vendorOf(itemID)
+local vendorOf
+do
+local retryAt, frameAt, probes = {}, nil, 0
+vendorOf = function(itemID, learn)
     local v = db.vendorVerified and db.vendorVerified[tostring(itemID)]
     if v and v > 0 then return v end
+    if not learn or not (C_TooltipInfo and C_TooltipInfo.GetItemByID) then return 0 end
+    local now = GetTime()
+    if frameAt ~= now then frameAt, probes = now, 0 end
+    if probes >= 8 or now < (retryAt[itemID] or 0) then return 0 end
+    probes = probes + 1
+    retryAt[itemID] = now + 60
+    -- A base-item tooltip has no hovered stack or unrelated money frames.
+    local ok, tip = pcall(C_TooltipInfo.GetItemByID, itemID)
+    if ok and type(tip) == "table" and (not tip.id or tip.id == itemID) and type(tip.lines) == "table" then
+        local sellType = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.SellPrice
+        for _, row in ipairs(tip.lines) do
+            if type(row) == "table" and ((sellType and row.type == sellType)
+                or (SELL_PRICE and row.leftText == SELL_PRICE)) then
+                local price = num(row.price)
+                if price and price > 0 and price % 1 == 0 then
+                    db.vendorVerified = db.vendorVerified or {}
+                    db.vendorVerified[tostring(itemID)] = price
+                    retryAt[itemID] = nil
+                    return price
+                end
+            end
+        end
+    end
     return 0
+end
 end
 
 -- DEPOSIT PER UNIT for relisting. A flip only profits if the wallet can pay
@@ -711,8 +736,8 @@ end
 -- thresh finally tunes the sweep (it silently did nothing before):
 --   /fsn thresh 50 -> cheap items fire at 50% of market, >100g items at 20%
 --   /fsn thresh 70 -> cheap items fire at 70% - easy mode, a lot more hits
--- The deal line still never falls below the vendor sell price.
-local function dealLine(med, itemID)
+-- This is the AH resale route only. Merchant flips have their own payout cap.
+local function dealLine(med)
     local base = num(cfg.threshold) or 0.7
     base = math.min(0.99, math.max(0.01, base))
     local mult
@@ -720,10 +745,7 @@ local function dealLine(med, itemID)
     elseif med > 1000000 then mult = math.max(base, 0.75)  -- >100g: at least 25% off
     elseif med > 100000 then mult = math.max(base, 0.65)   -- >10g: at least 35% off
     else mult = base end                                   -- cheap: exactly /fsn thresh
-    local line = mult * med
-    local vs = vendorOf(itemID)
-    if vs > line then line = vs end
-    return line, mult
+    return math.floor(mult * med), mult
 end
 
 -- TOOLTIP INTELLIGENCE: hover any item anywhere and the book talks - market
@@ -739,30 +761,10 @@ if GameTooltip and GameTooltip.HookScript then
         if not okG or not link then return end
         local itemID = tonumber(tostring(link):match("item:(%d+)"))
         if not itemID then return end
-        -- VENDOR PRICE LEARNER: the native tooltip carries the TRUE sell
-        -- price (C_Item.GetItemInfo's sell slot is garbage here). The amount
-        -- sits in the tooltip's money frame; read it guarded - if the
-        -- structure ever changes, learning goes quiet instead of lying.
-        -- Learns BEFORE the display early-return: every hover teaches.
-        db.vendor = db.vendor or {}
-        if tt.NumLines and tt:NumLines() > 0 then
-            for li = 1, tt:NumLines() do
-                local lf = _G["GameTooltipTextLeft" .. li]
-                local txt = lf and lf:GetText()
-                if txt and txt:find("Sell Price") then
-                    local mf = _G.GameTooltipMoneyFrame1
-                    local amount = mf and (tonumber(mf.staticMoney) or (mf.info and tonumber(mf.info.amount)))
-                    if type(amount) == "number" and amount > 0 then
-                        db.vendor[tostring(itemID)] = amount
-                    end
-                    break
-                end
-            end
-        end
         local b = db.book[itemID]
         local med = b and freshMedian(b.s, time(), (cfg.freshMins or 45) * 60, 1) or nil
         local paid = db.boughtAt and (db.boughtAt[tostring(itemID)] or db.boughtAt[itemID])
-        local vend = vendorOf(itemID)
+        local vend = vendorOf(itemID, true)
         if not med and not paid and not (vend and vend > 0) then return end
         tt:AddLine(" ")
         tt:AddLine("|cffff7d0aForever Sniper|r", 1, 0.5, 0.05)
@@ -1148,10 +1150,13 @@ function S.purchaseBudget()
 end
 
 function S.salesPolicy(itemID, now)
-    if cfg.sales == false or cfg.tsm == false then return nil, nil, nil, "sales checks disabled" end
-    if not ForeverSniperTSM or not ForeverSniperTSM.sales then return nil, nil, nil, "TSM sales unavailable" end
+    if cfg.tsm == false then return nil, nil, "salesvolume", "TSM disabled" end
+    if not ForeverSniperTSM or not ForeverSniperTSM.sales then return nil, nil, "salesvolume", "TSM sales unavailable" end
     local data, unknown = ForeverSniperTSM.sales(itemID, now or time())
-    if not data then return nil, nil, nil, unknown end
+    if not data or not num(data.daily) or data.daily <= 0 then
+        return data, nil, "salesvolume", unknown or "no positive regional daily sales"
+    end
+    if cfg.sales == false then return data end
     local limit = data.daily and math.floor(data.daily * (cfg.saleShare or 0.10))
     if data.rate and data.rate < (cfg.saleRate or 0.05) then return data, limit, "liquidity" end
     if limit and limit < 1 then return data, limit, "liquidity" end
@@ -1160,13 +1165,25 @@ end
 
 function S.salesSummary(itemID)
     local data, limit, rejected, unknown = S.salesPolicy(itemID)
-    if not data then return "sales/liquidity unknown: " .. (unknown or "no verified data") end
+    if not data then return "deals blocked; regional sales unknown: " .. (unknown or "no verified data") end
     return string.format("regional sales %s (%.1fh old): avg %s; rate %s; daily/AH %s; exposure cap %s%s (not a sale guarantee)",
         data.region, (time() - data.stamp) / 3600,
         data.average and fmtMoney(data.average) or "unknown",
         data.rate and string.format("%.1f%%", data.rate * 100) or "unknown",
         data.daily and string.format("%.3f", data.daily) or "unknown",
-        limit and tostring(limit) or "unknown", rejected and "; rejected: low liquidity" or "")
+        limit and tostring(limit) or "none", rejected and ("; blocked: " .. (unknown or "low liquidity")) or "")
+end
+
+-- For an NPC exit the counterparty is the merchant, not an AH buyer.
+-- Never accept a saved offer's market estimate as proof of a vendor payout.
+function S.exitPolicy(id, kind, units, cost, reference)
+    if kind ~= "vendor" then return S.salesPolicy(id) end
+    local payout = num(vendorOf(id))
+    if not payout or not num(reference) or not num(units) or not num(cost)
+        or units < 1 or cost < 1 then return nil, nil, "vendorprofit" end
+    payout = math.min(payout, reference)
+    if payout * units - cost < 1 then return nil, nil, "vendorprofit" end
+    return nil, nil, nil, payout
 end
 
 function S.stockAllowance(itemID, salesLimit)
@@ -1217,12 +1234,17 @@ local function commodityPositionTerms(itemID, line, units, cost, market, kind, s
     if (units and (not num(units) or units < liveUnits)) or (cost and (not num(cost) or cost < liveCost)) then return nil, "grown" end
     if liveUnits < 1 then return nil, "empty" end
     kind = offerKind(itemID, line, kind) or (market ~= nil and "market" or "watch")
+    -- Recheck the selected quantity on every press, retry and quote. A large
+    -- browse total (or a previously large purchase) is not a discounted wall.
+    if kind == "dump" and liveUnits < 100 then kind = "market" end
     local sales, salesLimit, salesReason
-    if kind == "market" or kind == "dump" then
-        if policy then sales = policy.sales
-        else sales, salesLimit, salesReason = S.salesPolicy(itemID) end
-        if salesReason then return nil, salesReason end
+    if policy then sales = policy.sales
+    else
+        local payout
+        sales, salesLimit, salesReason, payout = S.exitPolicy(itemID, kind, liveUnits, liveCost, market)
+        if kind == "vendor" then market = payout end
     end
+    if salesReason then return nil, salesReason end
     local allowance, stockReason
     if policy then allowance = policy.allowance else allowance, stockReason = S.stockAllowance(itemID, salesLimit) end
     if not allowance then return nil, stockReason end
@@ -1249,11 +1271,17 @@ local function commodityPositionTerms(itemID, line, units, cost, market, kind, s
     if market ~= nil then
         market = num(market)
         if not market or market <= 0 then return nil, "invalid" end
-        if sales and sales.average then market = math.min(market, sales.average) end
+        if kind ~= "vendor" and sales and sales.average then market = math.min(market, sales.average) end
         resale = kind ~= "vendor" and competing and math.min(market, competing - 1) or market
         profit = math.floor(liveUnits * resale * (kind == "vendor" and 1 or (1 - (cfg.cut or 0.05))) - liveCost - reserve)
         if not num(profit) then return nil, "invalid" end
-        if profit < math.max(1, kind == "vendor" and (cfg.vendorMin or 5000) or (cfg.profit or 0)) then return nil, "profit" end
+        if profit < (kind == "vendor" and 1 or math.max(1, cfg.profit or 0)) then
+            if policy then
+                policy.profitExample={floor=first, prefixCeiling=line, units=liveUnits, cost=liveCost,
+                    reference=market, resale=resale, deposit=reserve, net=profit}
+            end
+            return nil, "profit"
+        end
     end
     return {units=liveUnits, cost=liveCost, reserve=reserve, walletCap=budget - reserve, profit=profit, first=first, resale=resale, kind=kind}
 end
@@ -1271,9 +1299,12 @@ function S.optimizedCommodityTerms(itemID, line, market, kind, snapshot)
     local policy = {allowance=allowance, budget=S.purchaseBudget(), sales=sales}
     -- Only fresh-history candidates reach this path. An empty order book never
     -- invents an exit price; the existing market reference remains the upper bound.
-    return ForeverSniperDepthOptimizer.choose(snapshot.tiers, math.floor(line), function(ceiling, lot)
-        return commodityPositionTerms(itemID, ceiling, nil, nil, market, kind, snapshot, lot, policy)
+    local terms,reason=ForeverSniperDepthOptimizer.choose(snapshot.tiers, math.floor(line), function(ceiling, lot)
+        local bulk = lot.units >= 100 and num(market) and ceiling <= 0.4 * math.min(market, sales and sales.average or market)
+            and (cfg.overhang or 0) > 0 and lot.units + lot.competingUnits > cfg.overhang
+        return commodityPositionTerms(itemID, ceiling, nil, nil, market, bulk and "dump" or "market", snapshot, lot, policy)
     end)
+    return terms,reason,reason=="profit" and policy.profitExample or nil
 end
 
 function S.remainderTerms(itemID, line, units, cost, market, kind, snapshot)
@@ -1393,8 +1424,8 @@ local nameByKey = {}
 
 local function nameOf(itemID, link)
     if nameByKey[itemID] then return nameByKey[itemID] end
-    if link then
-        local ok, name = pcall(anyGetItemInfo, link)
+    if link or itemID then
+        local ok, name = pcall(anyGetItemInfo, link or itemID)
         if ok and type(name) == "string" then
             nameByKey[itemID] = strlower(name)
             return nameByKey[itemID]
@@ -1433,7 +1464,7 @@ local function renderPopup()
     for i = #popupRows, 1, -1 do
         local d = popupRows[i]
         local alive = false
-        if d.t and time() - d.t > 600 then
+        if (d.t and time() - d.t > 600) or select(3,S.exitPolicy(d.itemID,d.kind,d.units,d.cost,d.market)) then
             table.remove(popupRows, i)
         else
             for _, dd in ipairs(S.deals) do
@@ -1602,7 +1633,7 @@ local function buildConfirm()
     f:SetSize(440, 240)
     f:SetPoint("CENTER")
     f:SetClampedToScreen(true)
-    tinsert(UISpecialFrames, "ForeverSniperConfirm")
+    if UISpecialFrames then table.insert(UISpecialFrames, "ForeverSniperConfirm") end
     f:SetMovable(true)
     f:EnableMouse(true)
     f:RegisterForDrag("LeftButton")
@@ -2095,6 +2126,12 @@ end
 -- deals, seen-listings and alert guards are db-backed: they survive /reload
 -- and relogs, so a restart never re-alerts listings you already dismissed
 S.deals = db.deals or {}
+for _,d in ipairs(S.deals) do
+    if d.kind=="dump" and (num(d.units) or 0)<100 then
+        d.kind="market"
+        d.tier=tierOf(d.market,d.unit)
+    end
+end
 db.deals = S.deals
 local MAX_FEED = 200
 local feedFrame, feedRows, feedStatus, feedEmpty
@@ -2163,6 +2200,7 @@ commodityActionState = function(itemID, link, line, units, cost, market, kind)
             or "The Auction House throttle is busy."
     end
     local ready, reason = commodityOfferReady(itemID, link, line, units, cost, market, kind)
+    if reason == "salesvolume" or reason == "liquidity" then return "Sales", false, S.salesSummary(itemID) end
     if reason == "budget" then return "Cost", false, "The complete position plus deposit reserve exceeds your wallet or spend cap." end
     if reason == "stocklimit" then return "Stock", false, "The complete position exceeds your per-item stock limit, including uncollected purchases." end
     if reason == "stockinfo" then return "Stock", false, "Stock data is unavailable or stale. Refresh owned auctions with /fsn sell; buying remains blocked." end
@@ -2251,7 +2289,7 @@ end
 
 function S.offerAvailable(offer)
     if not offer then return true end -- non-UI callers still validate complete tiers
-    if offer.gone or offer.bought then return false end
+    if offer.gone or offer.bought or select(3,S.exitPolicy(offer.id,offer.kind,offer.units,offer.cost,offer.market)) then return false end
     for _, d in ipairs(S.deals) do if d == offer then return true end end
     return false
 end
@@ -2287,6 +2325,242 @@ function S.clearFeedDeals()
     refreshDealPresentation()
 end
 
+-- One-shot quantities, never an item-ID sell list. Only matched AH mail or
+-- the player's explicit receipt acknowledgement can release units for sale.
+do
+    local mail, visit, split
+    local function held(id)
+        local n = C_Item and C_Item.GetItemCount and num(C_Item.GetItemCount(id,false))
+        return n and n >= 0 and n % 1 == 0 and n or nil
+    end
+    function S.markVendorBuy(id, units, total)
+        if cfg.autoVendor == false then return end
+        db.vendorLots = db.vendorLots or {}
+        local key = tostring(id)
+        local lot = db.vendorLots[key] or {ready=0, invoices={}, maxPaid=0}
+        local invoice = units .. ":" .. total
+        lot.invoices[invoice] = (lot.invoices[invoice] or 0) + 1
+        lot.maxPaid = math.max(lot.maxPaid, total / units)
+        db.vendorLots[key] = lot
+    end
+    local function reconcile(lot, count)
+        if lot.last and count < lot.last then lot.ready = math.max(0, lot.ready - (lot.last - count)) end
+        lot.last = count
+    end
+    local function release(key, lot, qty, count)
+        reconcile(lot,count)
+        lot.ready = math.min(count,lot.ready + qty)
+        printf("marked %d x item %s for the merchant; %d ready.",qty,key,lot.ready)
+    end
+    function S.ackVendorReceipt(id)
+        local key=tostring(id)
+        local lot=db.vendorLots and db.vendorLots[key]
+        local count=lot and held(id)
+        if not count then return end
+        local qty=0
+        for invoice,n in pairs(lot.invoices) do qty=qty+tonumber(invoice:match("^(%d+):"))*n end
+        if qty>0 then release(key,lot,qty,count); lot.invoices={} end
+        mail=nil
+    end
+    function S.vendorMailbox(open)
+        if not open or not db.vendorLots or not GetInboxInvoiceInfo or not GetInboxItem then mail=nil return end
+        local n,total=GetInboxNumItems()
+        if not n or (total and total>n) then mail=nil return end
+        local seen={}
+        for i=1,n do
+            local kind,_,_,bid,buyout=GetInboxInvoiceInfo(i)
+            if kind=="buyer" then
+                local _,id,_,qty=GetInboxItem(i,1)
+                local key=tostring(id)
+                local lot=db.vendorLots[key]
+                local paid=(num(buyout) or 0)>0 and buyout or bid
+                if lot and num(qty) and num(paid) then
+                    local invoice=qty..":"..paid
+                    if lot.invoices[invoice] then
+                        seen[key]=seen[key] or {}
+                        seen[key][invoice]=(seen[key][invoice] or 0)+1
+                    end
+                end
+            end
+        end
+        mail=mail or {}
+        for key,lot in pairs(db.vendorLots) do
+            local count=held(tonumber(key))
+            if count then
+                local m=mail[key] or {balance=count,counts={}}
+                for invoice,pending in pairs(lot.invoices) do
+                    local visible=(seen[key] or {})[invoice] or 0
+                    local before=m.counts[invoice] or 0
+                    local qty=tonumber(invoice:match("^(%d+):"))
+                    local copies=math.min(before-visible,pending,math.floor((count-m.balance)/qty))
+                    if copies>0 then
+                        release(key,lot,copies*qty,count)
+                        local reserved=num(db.stockPending[key]) or 0
+                        db.stockPending[key]=reserved>copies*qty and reserved-copies*qty or nil
+                        pending=pending-copies
+                        lot.invoices[invoice]=pending>0 and pending or nil
+                        before=before-copies
+                        m.balance=m.balance+copies*qty
+                    end
+                    if visible>before then m.balance=count end
+                    m.counts[invoice]=math.max(before,visible)
+                end
+                mail[key]=m
+            end
+        end
+    end
+    local function sellOne()
+        if not visit or not cfg.enabled or cfg.autoVendor==false or not MerchantFrame or not MerchantFrame:IsShown()
+            or (MerchantFrame.selectedTab and MerchantFrame.selectedTab~=1) or InCombatLockdown()
+            or not GetCursorInfo or GetCursorInfo() or not SellCursorItem or not C_Container then return end
+        local c=C_Container
+        if not c.GetContainerNumSlots or not c.GetContainerItemInfo or not c.PickupContainerItem then return end
+        for key,lot in pairs(db.vendorLots or {}) do
+            local id=tonumber(key)
+            local count=held(id)
+            if count then reconcile(lot,count) end
+            if count and lot.ready>0 and vendorOf(id)>lot.maxPaid then
+                local large,empty
+                for bag=0,(NUM_BAG_SLOTS or 4) do
+                    for slot=1,c.GetContainerNumSlots(bag) do
+                        local info=c.GetContainerItemInfo(bag,slot)
+                        if not info and bag==0 then empty=slot end
+                        if info and info.itemID==id and not info.isLocked and not info.hasNoValue
+                            and num(info.stackCount) and info.stackCount>0 then
+                            local qty=info.stackCount
+                            if qty<=lot.ready then
+                                c.PickupContainerItem(bag,slot)
+                                local kind,cursorID=GetCursorInfo()
+                                if kind~="item" or cursorID~=id then return end
+                                -- Debit before the API call. A missing result must
+                                -- never cause another sale on the next visit.
+                                lot.ready,lot.last=lot.ready-qty,count-qty
+                                if lot.ready==0 and not next(lot.invoices) then db.vendorLots[key]=nil end
+                                visit.wait={id=id,count=count-qty}
+                                SellCursorItem()
+                                diagnostic("vendor sale",string.format("submitted %d x item %d; %d marked units left",qty,id,lot.ready))
+                                return
+                            end
+                            large={bag,slot}
+                        end
+                    end
+                end
+                if large and empty and not split and c.SplitContainerItem then
+                    split=true
+                    c.SplitContainerItem(large[1],large[2],lot.ready)
+                    local kind,cursorID=GetCursorInfo()
+                    if kind=="item" and cursorID==id then c.PickupContainerItem(0,empty) end
+                    return -- a subsequent bag event must verify the exact stack
+                end
+                if large and not empty and not visit.warned then
+                    visit.warned=true; printf("vendor flip held: free one backpack slot to split the marked quantity.")
+                end
+            end
+        end
+    end
+    function S.vendorVisit(open)
+        visit=open and {} or nil; split=nil
+        if open then S.vendorBagUpdate() end
+    end
+    function S.vendorBagUpdate()
+        if not db.vendorLots or not next(db.vendorLots) then return end
+        for key,lot in pairs(db.vendorLots) do
+            local count=held(tonumber(key))
+            if count and not (visit and visit.wait and visit.wait.id==tonumber(key)) then reconcile(lot,count) end
+            if lot.ready==0 and not next(lot.invoices) then db.vendorLots[key]=nil end
+        end
+        if mail then S.vendorMailbox(true) end
+        local owner=visit
+        if not owner or owner.scheduled then return end
+        owner.scheduled=true
+        C_Timer.After(0.2,function()
+            if visit~=owner then return end
+            owner.scheduled=nil
+            if owner.wait and held(owner.wait.id)~=owner.wait.count then return end
+            if owner.wait then owner.wait=nil; split=nil end
+            sellOne()
+        end)
+    end
+end
+
+function S.chooseExit(id, candidate, snapshot)
+    local primary,reason,example=S.optimizedCommodityTerms(id,candidate.line,candidate.market,candidate.kind,snapshot)
+    if candidate.kind=="market" or candidate.kind=="dump" then
+        S.noteAHDecision("validation",primary and ("selected "..primary.kind) or reason,id,example,candidate.line)
+    end
+    local other=candidate.ahExit
+    if not other or candidate.kind~="vendor" or candidate.prebuy or candidate.forceSearch and candidate.refresh then return primary,reason end
+    snapshot.exitRoutes={line=candidate.line,market=candidate.market,kind="vendor",ahExit=other}
+    local ref=S.marketReference(id)
+    if not ref or ref<cfg.minUnit then
+        S.noteAHDecision("overlap","missing or low reference",id)
+        return primary,reason
+    end
+    ref=math.min(ref,other.market)
+    local line=math.min(other.line,(dealLine(ref)))
+    local ah,ahReason,ahExample=S.optimizedCommodityTerms(id,line,ref,other.kind,snapshot)
+    S.noteAHDecision("overlap",not ah and (ahReason or "no eligible lot") or (primary and primary.profit>=ah.profit and "NPC won" or "AH won"),id,ahExample,line)
+    if not ah then return primary,reason end
+    if not primary then return ah end
+    local winner=ah.profit>primary.profit and ah or primary
+    snapshot.exitComparison={kind=winner.kind,units=winner.units,cost=winner.cost,
+        npc=primary.profit,npcUnits=primary.units,net=ah.profit,ahUnits=ah.units}
+    return winner
+end
+
+function S.noteAHDecision(stage, reason, id, example, ceiling, price, reference, reportedQty, gateNet)
+    -- One bounded set of aggregate counters per UI session. Saving it lets
+    -- the desktop reader diagnose misses that never became purchase traces.
+    local stats=S.ahDecisions
+    if not stats then
+        stats={since=time(),counts={},lastItem={}}
+        S.ahDecisions,db.ahDecisions=stats,stats
+    end
+    if reason=="liquidity" or reason=="stocklimit" then
+        local data,limit=S.salesPolicy(id)
+        if reason=="liquidity" then
+            reason=data and data.rate and data.rate<(cfg.saleRate or 0.05) and "low sale rate" or "daily share below one unit"
+        else
+            local manual=num(db.stockLimits[tostring(id)])
+            if manual==nil then manual=cfg.maxStock end
+            reason=limit and (manual==0 or limit<(manual or 0)) and "daily volume exposure limit" or "stock exposure limit"
+        end
+    end
+    local key=stage..": "..(reason or "no eligible lot")
+    stats.counts[key]=(stats.counts[key] or 0)+1
+    stats.lastItem[key]=id
+    if not example and (not num(price) or not num(reference) or not num(reportedQty) or not num(ceiling)) then return end
+    stats.examples=stats.examples or {}
+    local previous=stats.examples[key]
+    local now=time()
+    if previous and now-previous.at<60 then return end
+    if not example then
+        -- Summary volume spans all prices. For a ceiling miss illustrate one
+        -- unit; for an admission rejection reproduce the gate's quantity.
+        local units=gateNet and reportedQty or 1
+        local deposit=(depositPerUnit(id,true) or math.ceil(price*0.05))*units
+        example={floor=price,reportedQty=reportedQty,units=units,cost=price*units,reference=reference,
+            resale=reference,deposit=deposit,gateNet=gateNet,basis=gateNet and "summary estimate" or "one-unit illustration"}
+    end
+    local proceeds=math.floor(example.resale*example.units*(1-(cfg.cut or 0.05)))
+    example.cut=example.resale*example.units-proceeds
+    example.net=example.net or proceeds-example.cost-example.deposit
+    example.basis=example.basis or "complete tiers"
+    example.at,example.id,example.ceiling=now,id,ceiling
+    stats.examples[key]=example
+end
+
+function S.exitText(a)
+    return string.format("Selected %s: NPC x%d net %s; AH x%d estimated net %s after cut and deposit.",
+        a.kind=="vendor" and "NPC" or "AH resale",a.npcUnits,fmtMoney(a.npc),a.ahUnits,fmtMoney(a.net))
+end
+
+function S.exitComparison(id,kind,units,cost)
+    local s=S.commoditySnapshots[id]
+    local a=s and s.exitComparison
+    if a and a.kind==kind and GetTime()>=s.t and GetTime()-s.t<=COMMODITY_SNAPSHOT_AGE and a.units==units and a.cost==cost then return a end
+end
+
 local function finishPurchase(p, source)
     if type(p) ~= "table" or not p.confirmed or db.unsettledPurchase ~= p then return end
     local id, units, total = purchaseDetails(p)
@@ -2295,6 +2569,7 @@ local function finishPurchase(p, source)
         return
     end
     S.purchaseResult(p, source)
+    if source=="server confirmed" and p.kind=="vendor" then S.markVendorBuy(id,units,total) end
     db.unsettledPurchase, S.outcomeOwner, S.snipePending = nil, nil, nil
     S.remainderRetry = nil
     S.session.spent = (S.session.spent or 0) + total
@@ -2377,7 +2652,7 @@ quickBuy = function(r)
     local med = b and freshMedian(b.s, time(), (cfg.freshMins or 45) * 60, 1) or nil
     local line = r.line
     if not line or line <= 0 then
-        line = med and select(1, dealLine(med, r.itemID)) or nil
+        line = med and select(1, dealLine(med)) or nil
     end
     if not line or line <= 0 then
         printf("no deal line known for %s yet - click the row once to search it.", r.link or ("item " .. r.itemID))
@@ -2395,6 +2670,8 @@ quickBuy = function(r)
             budget="full deal plus deposit reserve exceeds the budget - no partial wall purchased.",
             stocklimit="full deal exceeds your per-item stock limit - nothing purchased.",
             liquidity="fresh regional sales are below your liquidity policy - nothing purchased.",
+            salesvolume="no verified positive regional daily sales - nothing purchased.",
+            vendorprofit="no verified positive profit at the NPC sell price.",
             stockinfo="stock data is unavailable or stale - refresh /fsn sell before buying.",
             profit="full live deal does not clear the profit floor after fees - nothing purchased.",
             iteminfo="item eligibility is still loading - nothing purchased.",
@@ -2469,7 +2746,7 @@ local function collectDealGroups(forBuy)
     local walletCap = math.floor((GetMoney() or 0) * 0.95)
     local groups, order = {}, {}
     for _, cand in ipairs(S.deals) do
-        if not cand.bought and not cand.gone and num(cand.cost) and cand.cost > 0
+        if not cand.bought and not cand.gone and not select(3,S.exitPolicy(cand.id,cand.kind,cand.units,cand.cost,cand.market)) and num(cand.cost) and cand.cost > 0
             and num(cand.units) and cand.units > 0 and num(cand.unit) and cand.unit > 0 then
             local previous = groups[cand.id]
             -- Observations may overlap. Actual lots combine only from a
@@ -2800,7 +3077,7 @@ local function snipeOffer(d)
         snipeResume()
         refreshDealPresentation()
     end)
-    local profitText = terms.profit and ("est profit |cff7cff4f+" .. fmtMoney(terms.profit) .. "|r")
+    local profitText = terms.profit and ((terms.kind=="vendor" and "Vendor profit " or "AH estimated profit ") .. "|cff7cff4f+" .. fmtMoney(terms.profit) .. "|r")
         or "Absolute watch: resale profit is not estimated."
     f.body:SetText(string.format(
         "|cffffd100SNIPE - COMPLETE POSITION|r\n%s\n%d units at %s average each\nbuy ~%s + deposit ~%s = ~%s out of pocket\n%s",
@@ -2815,7 +3092,8 @@ local function updateExistingDeal(itemID, link, unit, market, sweep)
         if d.id == itemID and not d.bought then
             -- Quiet rediscovery may replace a retired row, but must never
             -- reactivate approvals that still hold the old table.
-            if d.gone then
+            if d.gone or (d.kind and d.kind ~= sweep.kind) then
+                d.gone = true
                 d = {id=itemID, link=d.link, bought=false}
                 S.deals[i] = d
             end
@@ -2870,10 +3148,9 @@ local function buildFeed()
     feedFrame:SetMovable(true)
     feedFrame:EnableMouse(true)
     feedFrame:RegisterForDrag("LeftButton")
-    tinsert(UISpecialFrames, "ForeverSniperFeed") -- ESC closes the feed
+    if UISpecialFrames then table.insert(UISpecialFrames, "ForeverSniperFeed") end
     -- Closing this window is temporary; it opens again on the next AH visit.
     feedFrame:SetClampedToScreen(true)
-    feedFrame:SetScript("OnShow", function() refreshFeed() end)
     feedFrame:SetScript("OnDragStart", feedFrame.StartMoving)
     feedFrame:SetScript("OnDragStop", feedFrame.StopMovingOrSizing)
     local bg = feedFrame:CreateTexture(nil, "BACKGROUND")
@@ -3006,6 +3283,8 @@ local function buildFeed()
             if self.link then GameTooltip:SetHyperlink(self.link) else GameTooltip:SetItemByID(self.itemID) end
             addPositionTooltip(self.units, self.cost, self.line, self.market2, self.positionProfit, self.itemID)
             local volatility = bookVolatility(self.itemID)
+            local choice = S.exitComparison(self.itemID,self.kind,self.units,self.cost)
+            if choice then GameTooltip:AddLine(S.exitText(choice),0.5,1,0.4,true) end
             if volatility then
                 GameTooltip:AddLine(string.format("observed price variation: %.0f%% (not expected profit)", volatility * 100), 0.7, 0.7, 0.7)
             end
@@ -3045,6 +3324,7 @@ local function buildFeed()
     feedStatus:SetJustifyH("LEFT")
     feedStatus:SetTextColor(0.55, 0.55, 0.6)
     feedStatus:SetText("|cff888888the sweep starts when the auction house opens - deals land here, best profit first.|r")
+    feedFrame:SetScript("OnShow", function() refreshFeed() end)
 end
 local function alertDeal(tier, itemID, link, unit, market, sweep, isNew)
     -- cosmetic functions are pcall'd: a sound/flash/toast failure must
@@ -3073,7 +3353,15 @@ end
 
 local function fireAlert(kind, itemID, link, unit, market, sweep, isNew)
     if not cfg.enabled or db.blacklist[itemID] then return end
+    local _, _, salesReason = S.exitPolicy(itemID, kind, sweep and sweep.units, sweep and sweep.cost, market)
+    if salesReason then
+        if kind=="market" or kind=="dump" then S.noteAHDecision("admission",salesReason,itemID) end
+        recordGate("offer", salesReason, itemID)
+        return
+    end
     if (kind == "market" or kind == "dump") and (not sweep or (num(sweep.profit) or 0) < math.max(1, cfg.profit or 0)) then
+        S.noteAHDecision("admission","profit",itemID,nil,sweep and sweep.line,
+            sweep and unit,market,sweep and sweep.units,sweep and sweep.profit)
         recordGate("offer", "estimated net below floor", itemID)
         return
     end
@@ -3095,13 +3383,22 @@ local function fireAlert(kind, itemID, link, unit, market, sweep, isNew)
         S.liveCandidates = S.liveCandidates or {}
         local queued = S.liveCandidates[itemID]
         if queued and queued.remainder then return end
+        if queued and queued.kind == "vendor" and not queued.refresh and kind ~= "vendor" then
+            if kind=="market" or kind=="dump" then queued.ahExit={kind=kind,line=sweep.line,market=market} end
+            return
+        end
         local detectedAt = GetTime()
         if queued then detectedAt = queued.detectedAt end
         S.liveCandidates[itemID] = { kind = kind, id = itemID, link = link,
             line = sweep.line or unit, market = market, profit = sweep.profit,
             detectedAt = detectedAt,
             t = queued and queued.t or GetTime(), refresh = queued and queued.refresh,
-            prebuy = queued and queued.prebuy, forceSearch = queued and queued.forceSearch }
+             prebuy = queued and queued.prebuy, forceSearch = queued and queued.forceSearch }
+        if kind=="vendor" and queued then
+            if queued.kind=="market" or queued.kind=="dump" then
+                S.liveCandidates[itemID].ahExit={kind=queued.kind,line=queued.line,market=queued.market}
+            else S.liveCandidates[itemID].ahExit=queued.ahExit end
+        end
         if not queued then recordGate("offer", "queued for live tiers", itemID) end
         return
     end
@@ -3148,7 +3445,9 @@ local function fireAlert(kind, itemID, link, unit, market, sweep, isNew)
     local label = link or (infoOf(itemID).name) or ("item " .. tostring(itemID))
     -- the action label: every deal says what to DO with it
     local action
-    if kind == "vendor" then
+    if sweep.exitComparison then
+        action = S.exitText(sweep.exitComparison)
+    elseif kind == "vendor" then
         action = "|cffffd100vendor value reference|r - no AH relist assumed"
     elseif market and market > 0 then
         action = "|cffffd100AH resale reference " .. fmtMoney(math.floor(market)) .. "|r - resale is not guaranteed"
@@ -3202,6 +3501,7 @@ end
 -- The scan ------------------------------------------------------------------------
 
 function S.stopSnapshot()
+    S.manualSnapshotUntil = nil
     local ticker = S.harvestTicker
     S.harvestTicker, S.scanning, S.replicateRequest, S.deepScanPending = nil, false, nil, nil
     S.harvestOwner, S.harvestProgress = nil, nil
@@ -3240,7 +3540,7 @@ local function completeScan(reason)
     -- One-time record of the return shape, so a future beta change is visible.
     if not db.shape then
         local ok, a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18 =
-            pcall(C_AuctionHouse.GetReplicateItemInfo, 1)
+            pcall(C_AuctionHouse.GetReplicateItemInfo, 0)
         if ok then
             local shape = {}
             local vals = { a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18 }
@@ -3262,19 +3562,7 @@ local function completeScan(reason)
     local t = time()
     local firstScan = S.prevList == nil
     local curMins, curSeen = {}, {}
-    local depth = {}     -- itemID -> { {unit=, count=}, ... } every priced listing
-    local cands = {}     -- new listings this scan (details for the alert pass)
-
-    -- Layout: the Forever client returns [3]=count, [10]=buyout, [17]=itemID,
-    -- [18]=loaded-flag, link via GetReplicateItemLink (Auctionator's live-proven
-    -- positions on this client); retail lineage is 1=itemID, 7=count, 8=link,
-    -- 9=quality, 14=buyout. Detect once from row 1, parse accordingly.
-    local foreverLayout = false
-    do
-        local okP, q1,q2,q3,q4,q5,q6,q7,q8,q9,q10,q11,q12,q13,q14,q15,q16,q17,q18 =
-            pcall(C_AuctionHouse.GetReplicateItemInfo, 1)
-        if okP and num(q17) and num(q17) > 0 then foreverLayout = true end
-    end
+    local quantities, changed = {}, {}
 
     -- Auctionator's ProcessBatch shape: the analysis tail is finishScan, the
     -- rows are harvested 250 at a time so a 3k-listing server never freezes
@@ -3284,92 +3572,11 @@ local function completeScan(reason)
     local function finishScan()
     if S.harvestOwner ~= owner then return end
 
-    -- Market deals: a new listing below the trusted reference's deal ceiling. The
-    -- whole depth under that line is swept (every unit of every cheap listing,
-    -- so stackables come as one lot), and the deal only fires if the estimated
-    -- resale profit - market after the AH cut, minus cost - clears the floor.
-    local deals = 0
-    do -- Trusted references can qualify candidates on the first full snapshot.
-        for _, c in ipairs(cands) do
-            if not db.blacklist[c.id] and c.unit >= cfg.minUnit then
-                local med = S.marketReference(c.id, t)
-                local lineR = med and dealLine(med, c.id) or nil
-                if med and med >= cfg.minUnit and lineR and c.unit <= lineR then
-                    local line = lineR
-                    -- exact overhang: units listed ABOVE the deal line queue
-                    -- ahead of the relist; too many means a slow flip
-                    local overhangUnits = 0
-                    for _, L in ipairs(depth[c.id] or {}) do
-                        if L.unit > line then overhangUnits = overhangUnits + L.count end
-                    end
-                    local q = qualityOf(c.id)
-                    local maxOver = cfg.overhang or 0
-                    local stackableR = infoOf(c.id).stackable
-                    if stackableR == false then
-                        -- stackables-only mode
-                    elseif stackableR == nil or q == -1 then
-                        requestItemLoad(c.id) -- uncached: passes next scan
-                    elseif q < (cfg.quality or 1) then
-                        dbg("skip " .. c.id .. ": quality " .. q .. " below bar, not a clean relist")
-                    elseif maxOver > 0 and overhangUnits > maxOver then
-                        dbg("skip " .. c.id .. ": " .. overhangUnits .. " units sit above the line, relist would queue")
-                    else
-                        local units, cost = 0, 0
-                        for _, L in ipairs(depth[c.id] or {}) do
-                            if L.unit <= line then
-                                units = units + L.count
-                                cost = cost + L.count * L.unit
-                            end
-                        end
-                        if units > 0 then
-                            local profit = math.floor(units * med * (1 - cfg.cut) - cost)
-                            if profit >= cfg.profit then
-                                fireAlert("market", c.id, c.link, c.unit, med,
-                                    { units = units, cost = cost, profit = profit, line = line }, true)
-                                deals = deals + 1
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    local rows = {}
+    for id in pairs(changed) do
+        rows[#rows+1] = {itemKey={itemID=id}, minPrice=curMins[id], totalQuantity=quantities[id]}
     end
-
-    -- Watch rules: absolute price, no history needed, fires even on scan one.
-    -- Swept against the rule's own ceiling the same way, so a stack of cheap
-    -- cloth reads as one lot, but no profit guess - the rule IS the decision.
-    if next(db.watch) ~= nil then
-        rebuildWatch()
-        for _, c in ipairs(cands) do
-            if not db.blacklist[c.id] then
-                local w = watchByID[c.id]
-                if not w and next(watchByName) then
-                    local name = nameOf(c.id, c.link)
-                    if name then
-                        w = watchByName[name]
-                        if w then
-                            db.watch[tostring(c.id)] = w
-                            db.watch["n:" .. name] = nil
-                        end
-                    end
-                end
-                local ceiling = w and watchMaxFor(c.id, w)
-                if ceiling and c.unit <= ceiling then
-                    local units, cost = 0, 0
-                    for _, L in ipairs(depth[c.id] or {}) do
-                        if L.unit <= ceiling then
-                            units = units + L.count
-                            cost = cost + L.count * L.unit
-                        end
-                    end
-                    if units == 0 then units, cost = c.count or 1, c.unit end
-                    fireAlert("watch", c.id, c.link, c.unit, nil,
-                        { units = units, cost = cost, line = ceiling })
-                    deals = deals + 1
-                end
-            end
-        end
-    end
+    S.processSnapshotRows(rows)
 
     -- Learn last so this scan's own deals cannot drag the median toward themselves.
     if S.harvestOwner ~= owner then return end
@@ -3384,12 +3591,12 @@ local function completeScan(reason)
     S.replicateLearned = true
     S.harvestOwner, S.harvestProgress = nil, nil
 
-    if not cfg.quiet and (firstScan or deals > 0) then
+    if not cfg.quiet and (firstScan or #rows > 0) then
         if firstScan then
             printf("scan 1 done: %d listings, %d items learned. Verified TSM references are live; local fallback needs %d time-spaced observations.",
                 n, db.stats.book, cfg.armAfter)
         else
-            printf("scan %d: %d listings, %d new, %d deal%s.", S.scansDone, n, #cands, deals, deals == 1 and "" or "s")
+            printf("scan %d: %d listings; %d changed items evaluated.", S.scansDone, n, #rows)
         end
     end
 
@@ -3404,26 +3611,19 @@ local function completeScan(reason)
         local step = 0
         while rowIndex < n and step < 250 do
             if S.harvestOwner ~= owner then return end
-            rowIndex = rowIndex + 1
             local i = rowIndex
+            rowIndex = rowIndex + 1 -- client rows are 0..n-1; progress is a count
             local ok, a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18 =
                 pcall(C_AuctionHouse.GetReplicateItemInfo, i)
             if S.harvestOwner ~= owner then return end
             if not ok then
                 err("replicate:" .. i, a1)
             else
-                local itemID, count, buyout, link, quality
-                if foreverLayout then
+                local itemID, count, buyout
+                if num(a17) and a17 > 0 then
                     itemID, count, buyout = num(a17), num(a3), num(a10)
-                    if C_AuctionHouse.GetReplicateItemLink then
-                        local okL, l = pcall(C_AuctionHouse.GetReplicateItemLink, i)
-                        if S.harvestOwner ~= owner then return end
-                        if okL and type(l) == "string" then link = l end
-                    end
-                    -- no quality field in this layout; the alert filter tolerates nil
                 else
-                    itemID, count, buyout, quality = num(a1), num(a7), num(a14), num(a9)
-                    link = type(a8) == "string" and a8 or nil
+                    itemID, count, buyout = num(a1), num(a7), num(a14)
                 end
                 if itemID and itemID > 0 and count and count >= 1 and buyout and buyout > 0 then
                     local unit = math.floor(buyout / count)
@@ -3432,12 +3632,10 @@ local function completeScan(reason)
                     if not curMins[itemID] or unit < curMins[itemID] then
                         curMins[itemID] = unit
                     end
-                    local dl = depth[itemID]
-                    if not dl then dl = {}; depth[itemID] = dl end
-                    dl[#dl + 1] = { unit = unit, count = count }
+                    quantities[itemID] = (quantities[itemID] or 0) + count
                     local isNew = firstScan or curSeen[mk] > (S.prevList[mk] or 0)
                     if isNew then
-                        cands[#cands + 1] = { id = itemID, link = link, unit = unit, q = quality }
+                        changed[itemID] = true
                     end
                 end
             end
@@ -3476,17 +3674,28 @@ end
 --   * rows are harvested in 250-row batches (Auctionator's ProcessBatch)
 local SCAN_COOLDOWN = 15 * 60
 
-function requestReplicate()
-    if not cfg.enabled or not S.ahOpen or S.scanning or S.harvestOwner or S.harvestTicker or S.deepScan then return end
-    if focusedDeal() then return end
-    if S.nativeSellActive() then return end
-    if S.snipePending or db.unsettledPurchase or S.pending or S.buying or S.quote
-        or S.autoSearch or S.watchSearch or S.liveCandidate or S.batchSearch or not throttleGate() then return end
-    if C_AuctionHouse == nil then return end
-    if S.lastScan and time() - S.lastScan < math.min(cfg.every, 60) then return end
+function requestReplicate(manual)
+    if not cfg.enabled or not S.ahOpen then return nil,"scanner disabled or AH closed" end
+    if S.scanning or S.harvestOwner or S.harvestTicker or S.deepScan then return nil,"scan already active" end
+    if S.nativeSellActive() then return nil,"native sell form prepared" end
+    if S.snipePending or db.unsettledPurchase or S.pending or S.buying or S.quote or (S.batchBuy and S.batchBuy.pending) then return nil,"purchase or inspection active" end
+    if focusedDeal() then
+        if manual ~= true then return nil,"a deal is focused" end
+        local untilTime=S.dealFocus and S.dealFocus.buyWindowUntil
+        if not untilTime or GetTime()<untilTime then return nil,"busy" end
+    end
+    local check=cfg.prebuy and S.prebuyCheck
+    if (S.remainderRetry and GetTime()<S.remainderRetry.expires)
+        or (check and ((check.completedAt and GetTime()-check.completedAt<=2)
+            or (not check.finished and GetTime()-check.t<15))) then return nil,"busy" end
+    if S.autoSearch or S.watchSearch or S.liveCandidate or S.batchSearch or not throttleGate() then return nil,"busy" end
+    if manual == true and not canQuery() then return nil,"busy" end
+    if C_AuctionHouse == nil then return nil,"auction API unavailable" end
+    if S.lastScan and time() - S.lastScan < math.min(cfg.every, 60) then return nil,"a snapshot just completed" end
     local okN, n = pcall(C_AuctionHouse.GetNumReplicateItems)
     n = okN and math.floor(num(n) or 0) or 0
     if n > 0 and not S.replicateLearned then
+        S.manualSnapshotUntil, S.routineSince = nil, GetTime()
         dbg("replicate data present: n=" .. n .. " - harvesting, no new request")
         local request = {}
         S.replicateRequest, S.scanning = request, true
@@ -3498,9 +3707,10 @@ function requestReplicate()
     end
     if S.lastRequest and time() - S.lastRequest < SCAN_COOLDOWN then
         dbg("request cooldown: " .. (time() - S.lastRequest) .. "s since last, waiting for the event or other data")
-        return
+        return nil,"snapshot request cooldown"
     end
-    S.lastRequest = time()
+    S.manualSnapshotUntil, S.lastRequest = nil, time()
+    S.routineSince=GetTime()
     local request = {}
     S.replicateRequest, S.scanning = request, true
     local ok, e = pcall(C_AuctionHouse.ReplicateItems)
@@ -3511,7 +3721,7 @@ function requestReplicate()
         -- its cooldown, and never retire an owner installed by a callback.
         if S.replicateRequest == request then S.replicateRequest, S.scanning = nil, false end
         recordGate("snapshot", "request failed", nil)
-        return
+        return nil,"snapshot API request failed"
     end
     after(20, function()
         if S.replicateRequest ~= request or not S.scanning then return end
@@ -3671,6 +3881,12 @@ local SCAN_CATEGORIES = {
     { name = "Gems",         classID = 3, priority = 2 },
     { name = "Enhancements", classID = 8, priority = 2 },
 }
+if WOW_PROJECT_CAMELOT and WOW_PROJECT_ID == WOW_PROJECT_CAMELOT then
+    -- On Forever, 3 and 8 are obsolete Jewelry and Generic, not retail's
+    -- Gems and Enhancements. The same table drives discovery and deep pages.
+    SCAN_CATEGORIES[3] = {name="Reagents", classID=5, priority=2}
+    SCAN_CATEGORIES[4] = {name="Miscellaneous", classID=15, priority=2}
+end
 local rotationList, rotationIndex = {}, 0
 do
     local weights, total = {}, 0
@@ -3773,7 +3989,7 @@ local function nextAutoTarget(pool, cooldown)
         if pool and id and commodity == nil then requestItemLoad(id) end
         if id and not watchByID[id] and not db.blacklist[id] and commodity == true then
             local market = S.marketReference(id, now)
-            local line = market and dealLine(market, id)
+            local line = market and dealLine(market)
             local elapsed = GetTime() - (S.autoChecked[id] or -60)
             local eligible = market and market >= cfg.minUnit and line <= budget and elapsed >= (cooldown or 10)
             local info = eligible and infoOf(id)
@@ -3936,6 +4152,7 @@ end
 
 local function processBrowseRows(rows, added, source)
     rebuildWatch()
+    local snapshot = source == "full snapshot"
     -- each page arrives as EVERY result so far: walk only the rows we have
     -- not seen yet (a fresh result set resets browseRecorded before the call)
     -- the gate log ACCUMULATES across the result set: an added page with no
@@ -3961,13 +4178,13 @@ local function processBrowseRows(rows, added, source)
         local qty = num(r.totalQuantity) or 0
         if key and price and price > 0 then
             mins[key] = price
-            if qty and qty > 0 then
+            if not snapshot and qty > 0 then
                 noteStack(key, qty)
                 trackSold(key, qty, time())
             end
             -- VENDOR FLIP: priced under the vendor sell price = guaranteed
             -- instant profit. No market gates apply - the vendor always buys.
-            local sell = vendorOf(key)
+            local sell = vendorOf(key, true)
             -- vendor flips ignore the stackable filter: guaranteed profit is
             -- guaranteed, and gear vendored is gear sold
             if false then
@@ -3984,20 +4201,23 @@ local function processBrowseRows(rows, added, source)
             end
             if sell > 0 and price < sell and isNewListing(key, price) then
                 local est = (sell - price) * qty
-                -- guaranteed profit, but it still has to be WORTH the click:
-                -- a 2s fang with 1s of vendor margin is noise, not a deal
-                if est >= (cfg.vendorMin or 5000) then
+                if est >= 1 then
                     fireAlert("vendor", key, nil, price, sell,
-                        { units = qty, cost = price * qty, profit = est, line = sell })
-                else
-                    why("vendor margin under floor", key,
-                        " (" .. fmtMoney(est) .. " est vs " .. fmtMoney(cfg.vendorMin or 5000) .. " floor)")
+                        { units = qty, cost = price * qty, profit = est, line = sell - 1 })
                 end
             end
         -- WATCH RULES: absolute price targets, evaluated on EVERY browsed
         -- row - fixed prices, "under vendor" and "under DE value" modes.
         -- This is what makes hits constant instead of rotation-limited.
         local wr = watchByID[key]
+        if snapshot and not wr and watchByName and next(watchByName) then
+            local name = nameOf(key)
+            wr = name and watchByName[name]
+            if wr then
+                db.watch[tostring(key)], db.watch["n:" .. name] = wr, nil
+                rebuildWatch()
+            end
+        end
         -- if a watch rule exists in db but the index is stale (just set),
         -- rebuild on the spot - watch rules must fire IMMEDIATELY, not on
         -- the next sweep rotation
@@ -4012,37 +4232,49 @@ local function processBrowseRows(rows, added, source)
         end
         -- cheapest sort shows the true floor: open deals on this item priced
         -- above it are dead (the cheap ones got bought) - mark them gone
-        if S.sweepStats.lastSort == "cheapest" then
+        if not snapshot and S.sweepStats.lastSort == "cheapest" then
             markDealGone(key, price)
         end
             do
-                local med = S.marketReference(key, t)
+                local med, refSource = S.marketReference(key, t)
                 local dealLinePx = nil
                 if not med then
                     why("no fresh market reference", key)
                 elseif med < cfg.minUnit then
                     why("market under floor", key)
                 else
-                    dealLinePx = dealLine(med, key)
+                    local mult
+                    dealLinePx, mult = dealLine(med)
                     if price > dealLinePx then
-                        local _, mult = dealLine(med, key)
+                        S.noteAHDecision("discovery",price<=sell and "above AH ceiling at or below NPC payout" or "above AH ceiling",
+                            key,nil,dealLinePx,price,med,qty)
+                        -- Reference-price resale is optimistic until checked against live depth.
+                        local proceeds=math.floor(med*(1-(cfg.cut or 0.05)))
+                        if qty>0 and price<proceeds then
+                            local net=proceeds-price-(depositPerUnit(key,true) or math.ceil(price*0.05))
+                            if net>0 and not select(3,S.salesPolicy(key,t)) then
+                                local stats=S.ahDecisions
+                                stats.aboveCapPotential=(stats.aboveCapPotential or 0)+1
+                                local ex=stats.aboveCapExample
+                                if not ex or t-ex.at>=60 then
+                                    stats.aboveCapExample={at=t,id=key,floor=price,ceiling=dealLinePx,reference=med,
+                                        source=refSource,net=net,npcNet=sell-price}
+                                    S.depthSamplePending=stats.aboveCapExample
+                                end
+                            end
+                        end
                         why("not cheap enough", key, " (" .. fmtMoney(price) .. " vs line " .. fmtMoney(math.floor(dealLinePx)) .. " @" .. math.floor((1 - mult) * 100 + 0.5) .. "% off)")
                     end
                 end
                 if key == 4338 then
                 end
-                absorbTrack(key, med ~= nil and dealLinePx ~= nil and price <= dealLinePx, t)
+                if not snapshot then absorbTrack(key, med ~= nil and dealLinePx ~= nil and price <= dealLinePx, t) end
                 if med and med >= cfg.minUnit and dealLinePx and price <= dealLinePx and price >= 1 then
                     -- listability gates: verifiable quality (uncached items get a
                     -- load request and pass on the NEXT sweep - the client caches
                     -- item info asynchronously), a market not buried under
                     -- competing stock, and a NEW listing
                     local q = qualityOf(key)
-                    local overhang = cfg.overhang or 0
-                    -- Browse quantity spans all prices. It can identify the
-                    -- existing dump heuristic, but only full live tiers can
-                    -- establish how much stock sits ABOVE the deal ceiling.
-                    local crowded = overhang > 0 and qty > overhang
                     local stackable = infoOf(key).stackable
                     if stackable == false then
                         why("not stackable", key)
@@ -4053,20 +4285,10 @@ local function processBrowseRows(rows, added, source)
                         why("item info loading", key)
                     elseif q < (cfg.quality or 1) then
                         why("quality below floor", key)
-                    elseif crowded and qty >= 100 and price <= 0.4 * med then
-                        -- DUMP DETECTOR: a huge wall at a deep discount is a reset
-                        -- (someone quitting, or crashing a market). Goblins buy the
-                        -- floor and relist in stages as the queue clears.
-                        if isNewListing(key, price) then
-                            local cost = qty * price
-                            local est = math.floor(qty * med * (1 - cfg.cut) - cost)
-                            fireAlert("dump", key, nil, price, med,
-                                { units = qty, cost = cost, profit = est, line = price }, true)
-                        end
                     elseif not isNewListing(key, price) then
                         why("recently alerted at this price", key)
                     else
-                        local line = dealLine(med, key)
+                        local line = dealLinePx
                         local cost = qty * price
                         local est = math.floor(qty * med * (1 - cfg.cut) - cost)
                         fireAlert("market", key, nil, price, med,
@@ -4076,8 +4298,14 @@ local function processBrowseRows(rows, added, source)
             end
         end
     end
-    if next(mins) then mergeIntoBook(mins, t) end
-    S.browseRecorded = #rows
+    if not snapshot then
+        if next(mins) then mergeIntoBook(mins, t) end
+        S.browseRecorded = #rows
+    end
+end
+
+function S.processSnapshotRows(rows)
+    processBrowseRows(rows, false, "full snapshot")
 end
 
 do
@@ -4144,7 +4372,7 @@ do
             local checked = id and (S.batchChecked[id] or -60)
             if id and id > 0 and id % 1 == 0 and not watchByID[id] and not db.blacklist[id] and commodity == true then
                 local market = S.marketReference(id)
-                if market and market >= cfg.minUnit then
+                if (market and market >= cfg.minUnit) or (db.vendorVerified and db.vendorVerified[tostring(id)] and vendorOf(id) > 1) then
                     candidates[#candidates + 1] = {id=id, checked=checked}
                 end
             end
@@ -4228,6 +4456,13 @@ do
                 local metric = stats.batchLanes[lane] or {count=0,total=0,max=0}
                 metric.count, metric.total, metric.max = metric.count + 1, metric.total + gap, math.max(metric.max, gap)
                 stats.batchLanes[lane] = metric
+                if not S.deepScan and not S.scanning and not S.harvestOwner and previous>(S.routineSince or -1) then
+                    stats.routineLanes=stats.routineLanes or {}
+                    local clean=stats.routineLanes[lane] or {count=0,total=0,max=0}
+                    clean.count,clean.total,clean.max=clean.count+1,clean.total+gap,math.max(clean.max,gap)
+                    stats.routineLanes[lane]=clean
+                    db.routineRevisits=stats.routineLanes
+                end
             end
             S.batchChecked[id] = completedAt
             S.noteRevisit(id)
@@ -4285,7 +4520,37 @@ do
     end
 end
 
+function S.finishDepthSample(owner, snapshot, outcome)
+    local ex=owner.sample
+    local row={id=ex.id,at=time(),observedAt=ex.at,ask=ex.floor,reference=ex.reference,source=ex.source,
+        ceiling=ex.ceiling,outcome=outcome}
+    if snapshot then
+        local floor, nextPrice
+        local sizes={}
+        row.atOrBelowReference=0
+        for _,tier in ipairs(snapshot.tiers) do
+            local p,q=tier.price,tier.quantity
+            if q>0 then
+                sizes[p]=(sizes[p] or 0)+q
+                if not floor or p<floor then nextPrice,floor=floor,p
+                elseif p>floor and (not nextPrice or p<nextPrice) then nextPrice=p end
+                if p<=ex.reference then row.atOrBelowReference=row.atOrBelowReference+q end
+            end
+        end
+        row.floor,row.floorQty=floor,floor and sizes[floor]
+        row.nextPrice,row.nextQty=nextPrice,nextPrice and sizes[nextPrice]
+        row.outcome=floor and "complete" or "no purchasable units"
+    end
+    local stats=S.ahDecisions
+    stats.depthSamples=stats.depthSamples or {}
+    push(stats.depthSamples,8,row)
+end
+
 local function sweepQuery()
+    if S.manualSnapshotUntil and GetTime() >= S.manualSnapshotUntil then
+        S.manualSnapshotUntil = nil
+        printf("snapshot queue expired after 30s; /fsn status shows current activity.")
+    end
     if S.snipePending or S.pending or S.buying then return end
     if S.batchSearch and GetTime() - S.batchSearch.t >= 5 then
         S.failBatch("summary timed out; individual fallback")
@@ -4296,6 +4561,7 @@ local function sweepQuery()
         local owner = S[field]
         if owner and GetTime() - owner.t >= 10 then
             S[field] = nil
+            if owner.sample then S.finishDepthSample(owner,nil,"timeout") end
             S.sweepStats.timeouts = (S.sweepStats.timeouts or 0) + 1
             recordGate("search", "timed out", owner.id)
         end
@@ -4317,12 +4583,20 @@ local function sweepQuery()
     end
     if not canQuery() then return end
     if C_AuctionHouse == nil then return end
+    if S.manualSnapshotUntil then
+        local started, reason = requestReplicate(true)
+        if started then printf("queued full snapshot started.") return end
+        if reason ~= "busy" then
+            S.manualSnapshotUntil = nil
+            printf("queued snapshot not started: %s.", reason)
+        end
+    end
     if (cfg.maxStock > 0 or next(db.stockLimits) or (cfg.sales == true and cfg.tsm ~= false))
         and (not S.sellingOwnedUpdated or GetTime() - S.sellingOwnedUpdated > 15)
         and (not S.stockRefreshAt or GetTime() - S.stockRefreshAt >= 5)
         and not (S.liveCandidate or S.autoSearch or S.watchSearch) then
         S.stockRefreshAt = GetTime()
-        if S.requestSellingOwned() then return end
+        if S.requestSellingOwned(nil,true) then return end
     end
     for _, field in ipairs({"liveCandidate", "autoSearch", "watchSearch"}) do
         local owner = S[field]
@@ -4439,6 +4713,15 @@ local function sweepQuery()
     if sweepCount % 4 == 1 then watchKey, watchID, watchRule = nextWatchKey() end
     if targetSlot and C_AuctionHouse.SendSearchQuery then
         local key, id, w = watchKey, watchID, watchRule
+        local sample=S.depthSamplePending
+        if sample and not key and not cfg.targeted and not S.deepScan and not S.manualSnapshotUntil
+            and time()-sample.at<=60 and GetTime()>=(S.depthSampleAfter or 0)
+            and queryRequestCount()<45 and not db.blacklist[sample.id] and commodityFor(sample.id)==true then
+            S.depthSamplePending,S.depthSampleAfter=nil,GetTime()+120
+            local owner={id=sample.id,sample=sample,forceSearch=true}
+            if not sendTargetSearch("autoSearch",owner) then S.finishDepthSample(owner,nil,"request failed") end
+            return
+        end
         if not key and S.startBatch() then return end
         local target = not key and nextAutoTarget(targetedPool, cfg.targeted and 0 or nil) or nil
         if target then id = target.id end
@@ -4525,6 +4808,7 @@ local deepSend, deepNext, deepMore
 local function deepAbort(say)
     local d = S.deepScan
     S.deepScan = nil
+    if d then S.routineSince=GetTime() end
     if d and d.ticker then d.ticker:Cancel() end
     if say then printf("deep scan aborted - the auction house closed.") end
     updateScanPage()
@@ -4533,18 +4817,22 @@ end
 deepNext = function()
     local d = S.deepScan
     if not d then return end
-    local nxt = SCAN_CATEGORIES[(d.idx or 1) + 1]
-    if not nxt then
+    local completed=(d.completed or 0)+1
+    if completed>=#SCAN_CATEGORIES then
         local secs = math.floor(GetTime() - (d.started or GetTime()) + 0.5)
         db.lastDeepScan = time()
+        S.deepStartIndex=nil
         S.deepScan = nil
+        S.routineSince=GetTime()
         if d.ticker then d.ticker:Cancel() end
         updateScanPage()
         printf("|cffffd100Deep scan done|r: %s rows across %d categories in %ds - the book is primed.",
-            tostring(d.rows or 0), d.idx or 0, secs)
+            tostring(d.rows or 0), completed, secs)
         return
     end
-    d.idx, d.cat, d.pages, d.received = d.idx + 1, nxt, 0, false
+    d.completed=completed
+    d.idx=d.idx % #SCAN_CATEGORIES+1
+    d.cat, d.pages, d.received = SCAN_CATEGORIES[d.idx], 0, false
     deepSend()
 end
 
@@ -4629,9 +4917,10 @@ startDeepScan = function(force)
             return
         end
     end
-    S.deepScan = { idx = 1, cat = SCAN_CATEGORIES[1], pages = 0, rows = 0, started = GetTime() }
+    local idx=S.deepStartIndex or 1
+    S.deepScan = { idx = idx, cat = SCAN_CATEGORIES[idx], pages = 0, rows = 0, started = GetTime() }
     printf("deep scan: paging every %s listing into the book (item checks continue between pages)...",
-        SCAN_CATEGORIES[1].name)
+        SCAN_CATEGORIES[idx].name)
     S.deepScan.ticker = C_Timer.NewTicker(0.5, function()
         local d = S.deepScan
         if not d then return end
@@ -4650,8 +4939,12 @@ startDeepScan = function(force)
             d.pauseTick = nil
         end
         if not cfg.enabled or GetTime() - d.started > 120 then
+            -- No cursor survives a new browse query. Give the next category
+            -- first turn, then wrap and revisit this partial category last.
+            S.deepStartIndex=d.idx % #SCAN_CATEGORIES+1
             deepAbort(false)
-            printf("deep scan stopped: disabled or no completion within two minutes.")
+            printf("deep scan time limit: %d rows; %d/%d categories finished; interrupted %s; next pass starts at %s.",
+                d.rows,d.completed or 0,#SCAN_CATEGORIES,d.cat.name,SCAN_CATEGORIES[S.deepStartIndex].name)
             return
         end
         if blizzardBrowseActive() then return end -- the crash guard applies here too
@@ -4730,6 +5023,8 @@ end
 local stopRelisting -- forward: defined with the batch-relist block below
 
 local function stopSweeping()
+    S.depthSamplePending=nil
+    S.routineSince=GetTime()
     S.remainderRetry = nil
     observeQueryPressure(false)
     S.sweepWake = nil
@@ -4839,7 +5134,7 @@ do
         return true
     end
 
-    function S.requestSellingOwned(beforeQuery)
+    function S.requestSellingOwned(beforeQuery, stockRefresh)
         if not S.ahOpen then return false, "open the Auction House first" end
         if S.nativeSellActive() then return false, "native sell form prepared; finish or clear it first" end
         if S.snipePending or db.unsettledPurchase then return false, "purchase unresolved; check /fsn purchase" end
@@ -4847,7 +5142,11 @@ do
             return false, "purchase or inspection busy"
         end
         if S.scanning or S.harvestOwner or S.harvestTicker then return false, "snapshot busy" end
-        if S.autoSearch or S.watchSearch or S.liveCandidate or S.deepScan or S.batchSearch then return false, "scanner search busy" end
+        local deep=S.deepScan
+        -- A stock-only refresh has its own results event. It can use a
+        -- paced slot between deep pages without replacing the browse list.
+        local betweenPages=stockRefresh and not beforeQuery and deep and (deep.wantsPage or deep.needsSend)
+        if S.autoSearch or S.watchSearch or S.liveCandidate or (deep and not betweenPages) or S.batchSearch then return false, "scanner search busy" end
         local ready, reason = throttleGate()
         if not ready then return false, reason == "unavailable" and "auction readiness unavailable" or "auction throttle busy" end
         if not (C_AuctionHouse and C_AuctionHouse.QueryOwnedAuctions) then return false, "owned query API unavailable" end
@@ -5018,7 +5317,7 @@ do
             frame:RegisterForDrag("LeftButton")
             frame:SetScript("OnDragStart", frame.StartMoving)
             frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
-            tinsert(UISpecialFrames, "ForeverSniperSelling")
+            table.insert(UISpecialFrames, "ForeverSniperSelling")
             local bg = frame:CreateTexture(nil, "BACKGROUND")
             bg:SetAllPoints() bg:SetColorTexture(0.05, 0.05, 0.07, 0.97)
             frame.heading = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -5248,7 +5547,9 @@ f:SetScript("OnEvent", function(_, event, ...)
     if not ok then err(event, e) end
 end)
 
-onOptional("MAIL_SHOW", function() scanMailbox() end)
+onOptional("MAIL_SHOW", function() scanMailbox(); S.vendorMailbox(true) end)
+onOptional("MAIL_INBOX_UPDATE", function() if MailFrame and MailFrame:IsShown() then S.vendorMailbox(true) end end)
+onOptional("MAIL_CLOSED", function() S.vendorMailbox(false) end)
 
 on("PLAYER_LOGIN", function()
     buildPopup()
@@ -5331,7 +5632,7 @@ on("AUCTION_HOUSE_SHOW", function()
     end
 end)
 
-on("BAG_UPDATE_DELAYED", function() S.refreshSelling() end)
+on("BAG_UPDATE_DELAYED", function() S.refreshSelling(); S.vendorBagUpdate() end)
 
 -- UI error capture: Blizzard's own refusals ("not enough gold", "item already
 -- sold", ...) are not Lua errors and never reach ErrorTap - they only flash
@@ -5633,6 +5934,15 @@ local function onCommodityResults(itemID)
     itemID = num(itemID)
     if not itemID or itemID < 1 or itemID % 1 ~= 0 then return end
     S.wakeSweep()
+    local probe=S.autoSearch
+    if probe and probe.sample and probe.id==itemID then
+        local snapshot,reason=readCommodityTiers(itemID)
+        -- A sample gets one ordinary slot, never a pagination chain. Partial
+        -- results cannot establish the floor or the absence of competitors.
+        S.autoSearch=nil
+        S.finishDepthSample(probe,snapshot,reason or "unknown")
+        return
+    end
     local waiting = S.liveCandidates and S.liveCandidates[itemID]
     if waiting and waiting.forceSearch and not (S.liveCandidate and S.liveCandidate.id == itemID
         or S.watchSearch and S.watchSearch.id == itemID or S.autoSearch and S.autoSearch.id == itemID) then
@@ -5642,6 +5952,7 @@ local function onCommodityResults(itemID)
     if identity then diagnostic("commodity result identity", identity) end
     if snapshot then
         local previous = S.commoditySnapshots[itemID]
+        snapshot.priorExitRoutes = previous and previous.exitRoutes
         if previous and previous.remainder == S.remainderRetry then snapshot.remainder = previous.remainder end
         S.commoditySnapshots[itemID] = snapshot
         S.noteRevisit(itemID)
@@ -5709,6 +6020,9 @@ local function onCommodityResults(itemID)
         if S.liveCandidate == c then S.liveCandidate = nil end
         if not snapshot then
             recordGate("validation", reason or "no snapshot", itemID)
+            if c.kind=="market" or c.kind=="dump" or c.ahExit then
+                S.noteAHDecision("validation",reason or "no snapshot",itemID)
+            end
             return
         end
         local terms, rejected
@@ -5716,7 +6030,11 @@ local function onCommodityResults(itemID)
             snapshot.remainder = c.remainder or snapshot.remainder
             terms, rejected = S.remainderTerms(itemID, c.line, nil, nil, c.market, c.kind, snapshot)
         else
-            terms, rejected = S.optimizedCommodityTerms(itemID, c.line, c.market, c.kind, snapshot)
+            -- A second result can refresh a displayed position after its search
+            -- owner is gone. Recompute both exits, not just yesterday's winner.
+            local routes = c.refresh and not c.prebuy and not c.forceSearch and not c.ahExit
+                and snapshot.priorExitRoutes
+            terms, rejected = S.chooseExit(itemID,routes or c,snapshot)
         end
         if terms then
             if c.remainder then
@@ -5735,14 +6053,17 @@ local function onCommodityResults(itemID)
                     stats.responseMax = math.max(stats.responseMax or 0, stats.responseLast)
                 end
             end
-            fireAlert(c.kind, itemID, c.link, terms.first, terms.resale,
-                {units=terms.units,cost=terms.cost,profit=terms.profit,line=terms.line or c.line,verified=true}, true)
+            fireAlert(terms.kind, itemID, c.link, terms.first, terms.resale,
+                {units=terms.units,cost=terms.cost,profit=terms.profit,line=terms.line or (snapshot.exitRoutes or c).line,
+                    exitComparison=snapshot.exitComparison,verified=true}, true)
         else
             local reasons = {empty="no units below ceiling", budget="complete position exceeds budget",
                 profit="net after competition and deposit below floor", invalid="invalid position data",
                 quality="quality below floor", stackable="not stackable", iteminfo="item info loading",
                 overhang="live competing stock over limit", stocklimit="per-item stock limit reached",
-                liquidity="fresh regional sales below liquidity policy",
+                 liquidity="fresh regional sales below liquidity policy",
+                 salesvolume="no verified positive regional daily sales",
+                 vendorprofit="insufficient verified NPC profit",
                 stockinfo="stock data unavailable or stale"}
             recordGate("validation", reasons[rejected] or rejected, itemID)
             if c.refresh then markDealGone(itemID, math.huge) end
@@ -5783,7 +6104,10 @@ on("COMMODITY_PRICE_UPDATED", function(unitPrice, totalPrice)
         elseif not t or t < sp.units or t < u or t % 1 ~= 0 then rejected = "unreadable total price"
         elseif u > ceiling then rejected = "unit price above approved ceiling"
         elseif t > sp.tolTotal then rejected = "total above approved purchase cost"
-        elseif t > budget then rejected = "total above current budget" end
+        elseif t > budget then rejected = "total above current budget"
+        elseif sp.kind == "vendor" and select(3,S.exitPolicy(sp.deal.id,"vendor",sp.units,t,sp.market)) then
+            rejected = "quote below vendor profit floor"
+        end
         S.logPurchaseTiming(sp, rejected or "price caps passed")
         if rejected then
             local detail = string.format("%s; item %d x%d; quote unit/total %s/%s copper; caps unit/total/budget %.0f/%.0f/%.0f copper; age %.2fs",
@@ -5879,8 +6203,13 @@ end)
 
 -- merchant learner: the buyback list records what a vendor REALLY paid for
 -- everything sold to it - exact vendor prices, no guessing
-on("MERCHANT_SHOW", function()
-    C_Timer.After(1, function()
+do
+    local scheduled
+    local function learnBuyback()
+        if scheduled then return end
+        scheduled = true
+        C_Timer.After(0.1, function()
+        scheduled = nil
         if GetNumBuybackItems == nil or GetBuybackItemLink == nil then return end
         db.vendorVerified = db.vendorVerified or {}
         local n = GetNumBuybackItems() or 0
@@ -5888,12 +6217,17 @@ on("MERCHANT_SHOW", function()
             local okI, _, _, price, quantity = pcall(GetBuybackItemInfo, i)
             local okL, link = pcall(GetBuybackItemLink, i)
             local id = okL and link and tonumber(tostring(link):match("item:(%d+)"))
-            if okI and num(price) and price > 0 and num(quantity) and quantity > 0 and id then
+            if okI and num(price) and price > 0 and num(quantity) and quantity > 0
+                and quantity % 1 == 0 and price % quantity == 0 and id then
                 db.vendorVerified[tostring(id)] = math.floor(price / quantity)
             end
         end
-    end)
-end)
+        end)
+    end
+    on("MERCHANT_SHOW", function() learnBuyback(); S.vendorVisit(true) end)
+    onOptional("MERCHANT_CLOSED", function() S.vendorVisit(false) end)
+    onOptional("MERCHANT_UPDATE", learnBuyback)
+end
 
 -- options panel: plain-frame toggles and steppers, no templates needed ------
 local optionsFrame
@@ -6042,6 +6376,7 @@ local HELP = {
     "/fsn min 10s          ignore deals under this per-unit price",
     "/fsn quality 2        minimum rarity for market alerts (0 = any)",
     "/fsn profit 1g        minimum estimated resale profit (0 = off)",
+    "/fsn vendor [on|off|forget ID]  show or clear one-time merchant sale marks",
     "/fsn arm 2            scans of history before alerts fire",
     "/fsn fresh 45         minutes a price sample stays fresh (5-480)",
     "/fsn overhang 500     skip deals buried under more units (0 = off)",
@@ -6208,6 +6543,8 @@ SlashCmdList.FOREVERSNIPER = function(msg)
             "failure capture off. /fsn capture once arms one screenshot; /fsn capture off cancels.")
 
     elseif cmd == "" or cmd == "status" then
+        printf("vendor flips: %d verified NPC prices; any positive profit qualifies (1c per lot).",
+            countKeys(db.vendorVerified or {}))
         printf("database: %s; %d book items; spend cap %s; gold reserve %s.",
             db == ForeverSniperDB and "using saved table" or "TABLE MISMATCH",
             countKeys(db.book), fmtMoney(cfg.maxSpend or 0), fmtMoney(cfg.keepGold or 0))
@@ -6216,7 +6553,7 @@ SlashCmdList.FOREVERSNIPER = function(msg)
             S.scansDone, db.stats.book or 0, db.stats.deals or 0)
         printf("market reference: %s. /fsn tsm <itemID> inspects an item's reference.",
             cfg.tsm == false and "TSM disabled; local history only" or ForeverSniperTSM.status(time()))
-        printf("sales checks: %s; known rate floor %.1f%%, exposure cap %.1f%% of regional daily/AH volume. Unknown data retains fallback; /fsn sales ITEMID inspects coverage.",
+        printf("AH flips require positive regional daily sales; verified NPC flips use vendor profit instead. Extra sales checks: %s; rate floor %.1f%%, exposure cap %.1f%%. /fsn sales ITEMID inspects coverage.",
             cfg.sales == false and "off" or "on", (cfg.saleRate or 0.05) * 100, (cfg.saleShare or 0.10) * 100)
         local ss = S.sweepStats or { sent = 0, rows = 0, yields = 0 }
         printf("monitor timing: completed-check revisit last/mean/max %.1f/%.1f/%.1fs (%d repeats); detected-to-validated last/max %.1f/%.1fs. Not listing age or a Buy guarantee.",
@@ -6240,6 +6577,9 @@ SlashCmdList.FOREVERSNIPER = function(msg)
             local metric = ss.batchLanes and ss.batchLanes[lane]
             if metric then printf("%s batch revisit mean/max %.2f/%.2fs (%d repeats).", lane,
                 metric.total / math.max(1, metric.count), metric.max, metric.count) end
+            local routine=ss.routineLanes and ss.routineLanes[lane]
+            if routine then printf("%s routine-only revisit mean/max %.2f/%.2fs (%d repeats; excludes intervals crossing deep/full scans or stops).",
+                lane,routine.total/routine.count,routine.max,routine.count) end
         end
         printf("targeted list: %s. /fsn targeted on|off", S.targetedStatus())
         printf("prebuy new-search test: %s; timing evidence in /fsn diagnostics. No server snapshot age is available.", cfg.prebuy and "on (two presses)" or "off (normal one-press)")
@@ -6405,6 +6745,7 @@ SlashCmdList.FOREVERSNIPER = function(msg)
         if not id or id <= 0 or id % 1 ~= 0 then printf("usage: /fsn received <item ID or link>, only after collecting ALL reserved purchases") return end
         if S.snipePending or db.unsettledPurchase then printf("resolve the pending purchase first; reservations unchanged.") return end
         db.stockPending[tostring(id)] = nil
+        S.ackVendorReceipt(id)
         refreshDealPresentation()
         printf("item %d reservations cleared by your acknowledgment. Bags/bank and owned auctions still count toward its cap.", id)
 
@@ -6436,7 +6777,7 @@ SlashCmdList.FOREVERSNIPER = function(msg)
             printf("item %d: %s", id, S.salesSummary(id))
             return
         end
-        printf("sales checks %s: rate floor %.1f%%; exposure share %.1f%%. Unknown data is not proof of liquidity.",
+        printf("extra sales checks %s: rate floor %.1f%%; exposure share %.1f%%. AH flips require positive daily sales; profitable NPC exits are exempt.",
             cfg.sales == false and "off" or "on", (cfg.saleRate or 0.05) * 100, (cfg.saleShare or 0.10) * 100)
 
     elseif cmd == "tsm" then
@@ -6540,6 +6881,31 @@ SlashCmdList.FOREVERSNIPER = function(msg)
         else printf("usage: /fsn cut 5  (percent, 0-20)") end
 
     elseif cmd == "why" then
+        local ah=S.ahDecisions or db.ahDecisions
+        if ah then
+            local ex=ah.aboveCapExample
+            for _,r in ipairs(ah.depthSamples or {}) do
+                printf("Depth sample %d (%s): ask %dc, reference %.0fc; live floor %s, next %s; units at/below reference: %s.",
+                    r.id,r.outcome,r.ask,r.reference,r.floor and (r.floor.."c x"..r.floorQty) or "unknown",
+                    r.nextPrice and (r.nextPrice.."c x"..r.nextQty) or (r.floor and "none" or "unknown"),
+                    tostring(r.atOrBelowReference or "unknown"))
+            end
+            printf("Above-ceiling observations with positive one-unit reference margin and qualifying sales: %d (not validated offers).",ah.aboveCapPotential or 0)
+            if ex then printf("Example item %d: floor %dc, ceiling %dc, reference %.0fc (%s), net %.0fc after cut/deposit, NPC net %.0fc.",
+                ex.id,ex.floor,ex.ceiling,ex.reference,ex.source or "unknown source",ex.net,ex.npcNet) end
+            printf("AH candidate outcomes since %s%s (repeat observations, not distinct listings):",
+                date("%m-%d %H:%M",ah.since), S.ahDecisions and "" or " [last saved session]")
+            local keys={}
+            for key in pairs(ah.counts) do keys[#keys+1]=key end
+            table.sort(keys,function(a,b) return ah.counts[a]>ah.counts[b] or (ah.counts[a]==ah.counts[b] and a<b) end)
+            for _,key in ipairs(keys) do
+                printf("  %dx %s (last item %d)",ah.counts[key],key,ah.lastItem[key])
+                local e=ah.examples and ah.examples[key]
+                if e then printf("  sample %d (%s, copper): floor %.0f, AH ceiling %.0f, ref %.0f, exit %.0f; x%d cost %.0f, cut %.0f, deposit %.0f, net %.0f%s.",
+                    e.id,e.basis,e.floor,e.ceiling,e.reference,e.resale,e.units,e.cost,e.cut,e.deposit,e.net,
+                    e.gateNet and string.format(" (admission before deposit %.0f)",e.gateNet) or "") end
+            end
+        end
         local g, reasons = recentGateReasons()
         if not g then
             printf("no recent decision data - open the AH and wait a few seconds.")
@@ -6551,6 +6917,22 @@ SlashCmdList.FOREVERSNIPER = function(msg)
             end
         end
 
+    elseif cmd == "vendor" then
+        local forget=rest:match("^forget%s+(%d+)$")
+        if forget then
+            if db.vendorLots then db.vendorLots[tostring(tonumber(forget))]=nil end
+            printf("cleared merchant sale marks for item %s.",forget)
+            return
+        end
+        if rest=="off" then cfg.autoVendor=false; db.vendorLots=nil; S.vendorVisit(false); S.vendorMailbox(false)
+        elseif rest=="on" then cfg.autoVendor=true end
+        printf("vendor flips: %d verified NPC prices. Any positive vendor profit qualifies (1c per lot); no daily sales required.", countKeys(db.vendorVerified or {}))
+        printf("one-time merchant sales %s; /fsn vendor forget ID clears one item; off clears all; on marks future purchases.",cfg.autoVendor==false and "off" or "on")
+        for key,lot in pairs(db.vendorLots or {}) do
+            local pending=0
+            for invoice,n in pairs(lot.invoices) do pending=pending+n*tonumber(invoice:match("^(%d+):")) end
+            printf("item %s: %d awaiting collection, %d marked in bags.",key,pending,lot.ready)
+        end
     elseif cmd == "profit" and rest ~= "" then
         local v = rest == "0" and 0 or parseMoney(rest)
         if v then
@@ -6616,9 +6998,13 @@ SlashCmdList.FOREVERSNIPER = function(msg)
         end
 
     elseif cmd == "scan" then
-        if not S.ahOpen then printf("open the auction house window first.")
-        elseif requestReplicate() then printf("snapshot requested or cached snapshot queued for learning.")
-        else printf("snapshot not started: scanner busy, disabled, throttled or on cooldown. /fsn status shows progress.") end
+        local started, reason = requestReplicate(true)
+        if started then printf("snapshot requested or cached snapshot queued for learning.")
+        elseif reason=="busy" then
+            S.manualSnapshotUntil = S.manualSnapshotUntil or GetTime()+30
+            S.wakeSweep()
+            printf("snapshot queued for the next available search slot (up to 30s).")
+        else printf("snapshot not started: %s.", reason) end
 
     elseif cmd == "pop" then
         cfg.popup = not cfg.popup
