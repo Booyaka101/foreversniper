@@ -799,6 +799,18 @@ test('manual owned queries must repay validation debt and obey the rolling reque
   assert(not S.requestSellingOwned() and count('owned')==1)
 `));
 
+test('only stock maintenance may use a gap between deep pages', () => check(`
+  ${section('    local function queryOwned(', '\n    function S.lowOwnedSnapshot(')}
+  C_AuctionHouse.QueryOwnedAuctions=function() record('owned') end
+  S.deepScan={lastReq=now-2}; lastQueryAt=now-2
+  assert(not S.requestSellingOwned(nil,true))
+  S.deepScan.wantsPage=true
+  assert(not S.requestSellingOwned() and not S.requestSellingOwned(function() end,true))
+  ready=false; assert(not S.requestSellingOwned(nil,true))
+  ready=true; assert(S.requestSellingOwned(nil,true) and count('owned')==1)
+  assert(S.deepScan.wantsPage)
+`));
+
 test('batch replies use the shared candidate pipeline, never a tier snapshot', () => batchCheck(`
   submit=function(keys)
     assert(S.batchSearch and S.batchSearch.ids[keys[1].itemID])
@@ -938,6 +950,14 @@ test('weighted category rotation spreads classes without changing their shares',
     previous=cat.classID
   end
   assert(counts[7]==6 and counts[0]==6 and counts[3]==4 and counts[8]==4)
+`));
+
+test('Forever discovery and deep scans cover live reagent and miscellaneous classes', () => run(
+  setup + 'local WOW_PROJECT_CAMELOT,WOW_PROJECT_ID=100,100\n' + production + `
+  local counts={}
+  for i=1,10 do local id=nextCategory().classID; counts[id]=(counts[id] or 0)+1 end
+  assert(counts[7]==3 and counts[0]==3 and counts[5]==2 and counts[15]==2)
+  assert(SCAN_CATEGORIES[3].classID==5 and SCAN_CATEGORIES[4].classID==15)
 `));
 
 test('discovery receives every fourth slot with automatic targets available', () => check(`
