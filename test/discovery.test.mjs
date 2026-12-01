@@ -200,6 +200,16 @@ test('a discount inside the AH ceiling still qualifies independently of the NPC 
   complete(200,1,300,1); assert(admitted[1].sweep.kind=='market' and admitted[1].sweep.profit==82)
 `));
 
+test('positive-margin above-cap observations remain diagnostic and require qualifying demand', () => salesCheck(`
+  salesFeed(); market(); values.dbmarket=300; values.dbregionsaleavg=300
+  observe(240,15); observe(240,15)
+  assert(not S.liveCandidates and #admitted==0 and db.ahDecisions.aboveCapPotential==2)
+  local e=db.ahDecisions.aboveCapExample
+  assert(e.id==123 and e.floor==240 and e.ceiling==210 and e.reference==300 and e.net==43)
+  now=now+61; values.dbregionsoldperday=nil; observe(240,15)
+  assert(not S.liveCandidates and db.ahDecisions.aboveCapPotential==2)
+`));
+
 test('profit rejection examples distinguish the optimistic summary gate from actual complete-tier economics', () => salesCheck(`
   salesFeed(); market(); cfg.sales=false; cfg.profit=150
   values.dbmarket=300; values.dbregionsaleavg=300
