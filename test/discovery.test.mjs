@@ -102,6 +102,33 @@ test('sales data reaches live-tier admission and conservative profit estimates',
   assert(#admitted==1 and admitted[1].sweep.verified and admitted[1].sweep.profit==25480)
 `));
 
+test('one 16c ore among 600 expensive units is not a dump and cannot bypass overhang', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false
+  observe(16,601); assert(S.liveCandidates[123].kind=='market')
+  complete(16,1,8000,600)
+  assert(#admitted==0 and S.ahDecisions.counts['validation: overhang']==1)
+  observe(16,501); complete(16,1,8000,500)
+  assert(#admitted==1 and admitted[1].sweep.kind=='market' and admitted[1].sweep.units==1)
+`));
+
+test('only complete, non-owned bulk units at the discount qualify for the dump exception', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false; observe(16,700)
+  rows={{itemID=123,unitPrice=16,quantity=100,numOwnerItems=1},{itemID=123,unitPrice=8000,quantity=600}}
+  handlers.COMMODITY_SEARCH_RESULTS_UPDATED(123)
+  assert(#admitted==0)
+  observe(16,700); complete(16,100,8000,600)
+  assert(#admitted==1 and admitted[1].sweep.kind=='dump' and admitted[1].sweep.units==100)
+  assert(db.ahDecisions.counts['validation: selected dump']==1)
+`));
+
+test('a weakly discounted large prefix cannot borrow a one-unit floor discount', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false; observe(16,700)
+  rows={{itemID=123,unitPrice=16,quantity=1},{itemID=123,unitPrice=6000,quantity=99},
+    {itemID=123,unitPrice=8000,quantity=600}}
+  handlers.COMMODITY_SEARCH_RESULTS_UPDATED(123)
+  assert(#admitted==0 and db.ahDecisions.counts['validation: overhang']==1)
+`));
+
 test('only the verified NPC exit can queue and alert without reported AH volume', () => salesCheck(`
   salesFeed(); market(); values.dbregionsoldperday=nil
   vendorOf=function() return 9000 end

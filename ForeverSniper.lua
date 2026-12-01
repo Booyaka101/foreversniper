@@ -1237,6 +1237,9 @@ local function commodityPositionTerms(itemID, line, units, cost, market, kind, s
     if (units and (not num(units) or units < liveUnits)) or (cost and (not num(cost) or cost < liveCost)) then return nil, "grown" end
     if liveUnits < 1 then return nil, "empty" end
     kind = offerKind(itemID, line, kind) or (market ~= nil and "market" or "watch")
+    -- Recheck the selected quantity on every press, retry and quote. A large
+    -- browse total (or a previously large purchase) is not a discounted wall.
+    if kind == "dump" and liveUnits < 100 then kind = "market" end
     local sales, salesLimit, salesReason
     if policy then sales = policy.sales
     else
@@ -1294,7 +1297,9 @@ function S.optimizedCommodityTerms(itemID, line, market, kind, snapshot)
     -- Only fresh-history candidates reach this path. An empty order book never
     -- invents an exit price; the existing market reference remains the upper bound.
     return ForeverSniperDepthOptimizer.choose(snapshot.tiers, math.floor(line), function(ceiling, lot)
-        return commodityPositionTerms(itemID, ceiling, nil, nil, market, kind, snapshot, lot, policy)
+        local bulk = lot.units >= 100 and num(market) and ceiling <= 0.4 * math.min(market, sales and sales.average or market)
+            and (cfg.overhang or 0) > 0 and lot.units + lot.competingUnits > cfg.overhang
+        return commodityPositionTerms(itemID, ceiling, nil, nil, market, bulk and "dump" or "market", snapshot, lot, policy)
     end)
 end
 
@@ -2117,6 +2122,12 @@ end
 -- deals, seen-listings and alert guards are db-backed: they survive /reload
 -- and relogs, so a restart never re-alerts listings you already dismissed
 S.deals = db.deals or {}
+for _,d in ipairs(S.deals) do
+    if d.kind=="dump" and (num(d.units) or 0)<100 then
+        d.kind="market"
+        d.tier=tierOf(d.market,d.unit)
+    end
+end
 db.deals = S.deals
 local MAX_FEED = 200
 local feedFrame, feedRows, feedStatus, feedEmpty
@@ -2470,20 +2481,50 @@ end
 
 function S.chooseExit(id, candidate, snapshot)
     local primary,reason=S.optimizedCommodityTerms(id,candidate.line,candidate.market,candidate.kind,snapshot)
+    if candidate.kind=="market" or candidate.kind=="dump" then
+        S.noteAHDecision("validation",primary and ("selected "..primary.kind) or reason,id)
+    end
     local other=candidate.ahExit
     if not other or candidate.kind~="vendor" or candidate.prebuy or candidate.forceSearch and candidate.refresh then return primary,reason end
     snapshot.exitRoutes={line=candidate.line,market=candidate.market,kind="vendor",ahExit=other}
     local ref=S.marketReference(id)
-    if not ref or ref<cfg.minUnit then return primary,reason end
+    if not ref or ref<cfg.minUnit then
+        S.noteAHDecision("overlap","missing or low reference",id)
+        return primary,reason
+    end
     ref=math.min(ref,other.market)
     local line=math.min(other.line,(dealLine(ref,id)))
-    local ah=S.optimizedCommodityTerms(id,line,ref,other.kind,snapshot)
+    local ah,ahReason=S.optimizedCommodityTerms(id,line,ref,other.kind,snapshot)
+    S.noteAHDecision("overlap",not ah and (ahReason or "no eligible lot") or (primary and primary.profit>=ah.profit and "NPC won" or "AH won"),id)
     if not ah then return primary,reason end
     if not primary then return ah end
     local winner=ah.profit>primary.profit and ah or primary
     snapshot.exitComparison={kind=winner.kind,units=winner.units,cost=winner.cost,
         npc=primary.profit,npcUnits=primary.units,net=ah.profit,ahUnits=ah.units}
     return winner
+end
+
+function S.noteAHDecision(stage, reason, id)
+    -- One bounded set of aggregate counters per UI session. Saving it lets
+    -- the desktop reader diagnose misses that never became purchase traces.
+    local stats=S.ahDecisions
+    if not stats then
+        stats={since=time(),counts={},lastItem={}}
+        S.ahDecisions,db.ahDecisions=stats,stats
+    end
+    if reason=="liquidity" or reason=="stocklimit" then
+        local data,limit=S.salesPolicy(id)
+        if reason=="liquidity" then
+            reason=data and data.rate and data.rate<(cfg.saleRate or 0.05) and "low sale rate" or "daily share below one unit"
+        else
+            local manual=num(db.stockLimits[tostring(id)])
+            if manual==nil then manual=cfg.maxStock end
+            reason=limit and (manual==0 or limit<(manual or 0)) and "daily volume exposure limit" or "stock exposure limit"
+        end
+    end
+    local key=stage..": "..(reason or "no eligible lot")
+    stats.counts[key]=(stats.counts[key] or 0)+1
+    stats.lastItem[key]=id
 end
 
 function S.exitText(a)
@@ -3290,8 +3331,13 @@ end
 local function fireAlert(kind, itemID, link, unit, market, sweep, isNew)
     if not cfg.enabled or db.blacklist[itemID] then return end
     local _, _, salesReason = S.exitPolicy(itemID, kind, sweep and sweep.units, sweep and sweep.cost, market)
-    if salesReason then recordGate("offer", salesReason, itemID) return end
+    if salesReason then
+        if kind=="market" or kind=="dump" then S.noteAHDecision("admission",salesReason,itemID) end
+        recordGate("offer", salesReason, itemID)
+        return
+    end
     if (kind == "market" or kind == "dump") and (not sweep or (num(sweep.profit) or 0) < math.max(1, cfg.profit or 0)) then
+        S.noteAHDecision("admission","profit",itemID)
         recordGate("offer", "estimated net below floor", itemID)
         return
     end
@@ -4280,11 +4326,6 @@ local function processBrowseRows(rows, added, source)
                     -- item info asynchronously), a market not buried under
                     -- competing stock, and a NEW listing
                     local q = qualityOf(key)
-                    local overhang = cfg.overhang or 0
-                    -- Browse quantity spans all prices. It can identify the
-                    -- existing dump heuristic, but only full live tiers can
-                    -- establish how much stock sits ABOVE the deal ceiling.
-                    local crowded = overhang > 0 and qty > overhang
                     local stackable = infoOf(key).stackable
                     if stackable == false then
                         why("not stackable", key)
@@ -4295,16 +4336,6 @@ local function processBrowseRows(rows, added, source)
                         why("item info loading", key)
                     elseif q < (cfg.quality or 1) then
                         why("quality below floor", key)
-                    elseif crowded and qty >= 100 and price <= 0.4 * med then
-                        -- DUMP DETECTOR: a huge wall at a deep discount is a reset
-                        -- (someone quitting, or crashing a market). Goblins buy the
-                        -- floor and relist in stages as the queue clears.
-                        if isNewListing(key, price) then
-                            local cost = qty * price
-                            local est = math.floor(qty * med * (1 - cfg.cut) - cost)
-                            fireAlert("dump", key, nil, price, med,
-                                { units = qty, cost = cost, profit = est, line = price }, true)
-                        end
                     elseif not isNewListing(key, price) then
                         why("recently alerted at this price", key)
                     else
@@ -5954,6 +5985,9 @@ local function onCommodityResults(itemID)
         if S.liveCandidate == c then S.liveCandidate = nil end
         if not snapshot then
             recordGate("validation", reason or "no snapshot", itemID)
+            if c.kind=="market" or c.kind=="dump" or c.ahExit then
+                S.noteAHDecision("validation",reason or "no snapshot",itemID)
+            end
             return
         end
         local terms, rejected
@@ -6809,6 +6843,15 @@ SlashCmdList.FOREVERSNIPER = function(msg)
         else printf("usage: /fsn cut 5  (percent, 0-20)") end
 
     elseif cmd == "why" then
+        local ah=S.ahDecisions or db.ahDecisions
+        if ah then
+            printf("AH candidate outcomes since %s%s (repeat observations, not distinct listings):",
+                date("%m-%d %H:%M",ah.since), S.ahDecisions and "" or " [last saved session]")
+            local keys={}
+            for key in pairs(ah.counts) do keys[#keys+1]=key end
+            table.sort(keys,function(a,b) return ah.counts[a]>ah.counts[b] or (ah.counts[a]==ah.counts[b] and a<b) end)
+            for _,key in ipairs(keys) do printf("  %dx %s (last item %d)",ah.counts[key],key,ah.lastItem[key]) end
+        end
         local g, reasons = recentGateReasons()
         if not g then
             printf("no recent decision data - open the AH and wait a few seconds.")

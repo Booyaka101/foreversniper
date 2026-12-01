@@ -782,6 +782,26 @@ test('only live server-confirmed vendor purchases create one-shot merchant marks
   end
 `));
 
+test('a displayed dump that shrinks below 100 units loses the competition exception on Buy', () => salesCheck(`
+  salesFeed(); cfg.overhang=500
+  snapshot({{price=16,quantity=1},{price=8000,quantity=600}})
+  quickBuy({itemID=123,line=16,units=100,cost=1600,market2=5000,kind='dump'})
+  assert(calls.start==0 and not S.snipePending)
+`));
+
+test('AH diagnostic counters distinguish an exposure rejection and a vendor-winning overlap', () => salesCheck(`
+  salesFeed(); cfg.minUnit=1; values.dbregionsoldperday=10
+  function S.marketReference() return 250 end
+  local wall=snapshot({{price=50,quantity=2},{price=200,quantity=5}})
+  S.chooseExit(123,{kind='market',line=50,market=250},wall)
+  assert(db.ahDecisions.counts['validation: daily volume exposure limit']==1)
+  values.dbregionsoldperday=1000; now=now+31; S.sellingOwnedUpdated=now
+  dealLine=function() return 50 end
+  S.marketReference=function() return 101 end
+  local terms=S.chooseExit(123,{kind='vendor',market=100,line=99,ahExit={kind='market',line=50,market=250}},wall)
+  assert(terms.kind=='vendor' and db.ahDecisions.counts['overlap: NPC won']==1)
+`));
+
 test('reserve command supports setting, disabling, and rejecting invalid input', () => commandCheck(`
   command("keep","10g"); assert(cfg.keepGold==100000)
   command("keep","0"); assert(cfg.keepGold==0)
