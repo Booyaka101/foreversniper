@@ -410,7 +410,14 @@ is retained and refreshed at most once a minute.
 `/fsn why` also counts above-ceiling observations that would have a positive
 one-unit margin at the reference price after cut and deposit, with qualifying
 regional sales. The example includes the reference source. It does not request
-tiers, check actual resale depth, approve a purchase or change the ceiling.
+tiers for every observation or change the ceiling. At most once every two
+minutes the ordinary scheduler may spend one monitoring slot on a recent
+commodity example. It yields to watches, candidate validation and shared AH
+readiness, and skips sampling at 45 or more requests in the rolling minute.
+`/fsn why` retains eight results: live floor and quantity, next distinct
+price and quantity, and total competing units at or below reference. Only
+complete results supply prices; partial replies and timeouts are inconclusive.
+These checks do not generate offers.
 `/fsn status` separates routine-only batch revisits from wall-clock revisits:
 the routine-only numbers exclude intervals crossing deep/full scans or stops.
 
