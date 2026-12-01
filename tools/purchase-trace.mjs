@@ -17,6 +17,7 @@ function report() {
   const trace = globals.get('ForeverSniperTrace')?.value;
   const entries = luaSequence(trace?.records ?? db.diagnostics).filter(r => /^(boot|purchase|remainder|prebuy|commodity result)/.test(r.domain));
   console.log(JSON.stringify({savedAt:fs.statSync(file).mtime.toISOString(),source:trace?'trace':'legacy', entries,
+    ahDecisions:db.ahDecisions ?? null,
     recentPurchases:luaSequence(db.purchases).slice(-10).map(({t,id,units,total,source})=>({t,id,units,total,source})),
     unsettled:db.unsettledPurchase ? {id:db.unsettledPurchase.deal?.id,units:db.unsettledPurchase.units,
       attempt:db.unsettledPurchase.attempt,reason:db.unsettledPurchase.reason} : null},null,2));

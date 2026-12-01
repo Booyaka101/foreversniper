@@ -389,6 +389,16 @@ The quote is checked against that payout before confirmation. `/fsn vendor`
 shows the count of verified NPC payouts. Discovery learns from single-item
 native sell-price tooltips when available, and from actual merchant buybacks.
 
+**Dump classification.** A browse summary cannot establish a bulk discount.
+The complete commodity results must show at least 100 purchasable units in
+the selected lot, all priced at or below 40% of its reference, in a crowded
+market. Smaller lots use the ordinary competition limit. `/fsn why` reports
+AH candidate outcomes, including admission and validation rejections and
+comparisons that selected the NPC exit. Counts include repeated checks and
+reflect the optimizer's final reason when it rejects all eligible prefixes.
+The most recent session's counters are readable after `/reload` with
+`node tools/purchase-trace.mjs`.
+
 **Automatic exit choice.** When discovery finds both a vendor flip and an AH
 flip, one complete search prices both. The NPC lot includes units below the
 verified merchant payout. The AH optimizer can select a different quantity
