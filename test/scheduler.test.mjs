@@ -123,6 +123,22 @@ test('a manual snapshot waits for a ready slot, expires, and does not override a
   S.manualSnapshotUntil=now+30; sweepQuery(); assert(not S.manualSnapshotUntil)
 `));
 
+test('only explicit snapshots may pass an expired focus window, with quote, prebuy, retry and ownership gates intact', () => check(`
+  ${section('local SCAN_COOLDOWN =', '\n-- scanner monitor:')}
+  C_AuctionHouse.GetNumReplicateItems=function() return 0 end
+  C_AuctionHouse.ReplicateItems=function() record("snapshot") end
+  focus={id=123}; S.dealFocus={deal=focus}
+  assert(not requestReplicate(true))
+  S.dealFocus.buyWindowUntil=now+5;assert(not requestReplicate(true))
+  now=now+5;assert(not requestReplicate())
+  cfg.prebuy=true; S.prebuyCheck={t=now-3,finished=true,completedAt=now-1};assert(not requestReplicate(true));S.prebuyCheck=nil
+  S.remainderRetry={expires=now+1};assert(not requestReplicate(true));S.remainderRetry=nil
+  db.unsettledPurchase={};assert(not requestReplicate(true));db.unsettledPurchase=nil
+  S.batchSearch={};assert(not requestReplicate(true));S.batchSearch=nil
+  ready=false;assert(not requestReplicate(true));ready=true
+  assert(requestReplicate(true) and count("snapshot")==1)
+`));
+
 test('hardware-origin remainder recovery forces a new search ahead of focus and discovery debt', () => check(`
   local retry={id=456,expires=110}
   S.remainderRetry=retry
@@ -613,6 +629,17 @@ test('batch revisit metrics exclude individual validation and do not invent a fi
   now=103; assert(S.startBatch()); S.readBatch()
   assert(S.sweepStats.batchRevisitLast==3 and S.sweepStats.batchRevisitCount==1)
   assert(S.sweepStats.batchRevisitTotal==3 and S.sweepStats.batchRevisitMax==3)
+`));
+
+test('routine-only measurements exclude crossing a deep scan but retain its wall-clock gap', () => batchCheck(`
+  db.book={[123]={s={100}}}
+  assert(S.startBatch()); S.readBatch()
+  now=102; assert(S.startBatch()); S.readBatch()
+  S.deepScan={idx=4,started=102,rows=0}; now=180; deepNext()
+  now=181; assert(S.startBatch()); S.readBatch()
+  now=184; assert(S.startBatch()); S.readBatch()
+  local all=S.sweepStats.batchLanes.coverage; local clean=db.routineRevisits.coverage
+  assert(all.count==3 and all.max==79 and clean.count==2 and clean.total==5 and clean.max==3)
 `));
 
 test('complete batch absence or higher floor re-arms a same-price return, not unchanged rows', () => batchCheck(`

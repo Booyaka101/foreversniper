@@ -3674,19 +3674,28 @@ end
 --   * rows are harvested in 250-row batches (Auctionator's ProcessBatch)
 local SCAN_COOLDOWN = 15 * 60
 
-function requestReplicate()
+function requestReplicate(manual)
     if not cfg.enabled or not S.ahOpen then return nil,"scanner disabled or AH closed" end
     if S.scanning or S.harvestOwner or S.harvestTicker or S.deepScan then return nil,"scan already active" end
-    if focusedDeal() then return nil,"a deal is focused" end
     if S.nativeSellActive() then return nil,"native sell form prepared" end
-    if S.snipePending or db.unsettledPurchase or S.pending or S.buying or S.quote then return nil,"purchase or inspection active" end
+    if S.snipePending or db.unsettledPurchase or S.pending or S.buying or S.quote or (S.batchBuy and S.batchBuy.pending) then return nil,"purchase or inspection active" end
+    if focusedDeal() then
+        if manual ~= true then return nil,"a deal is focused" end
+        local untilTime=S.dealFocus and S.dealFocus.buyWindowUntil
+        if not untilTime or GetTime()<untilTime then return nil,"busy" end
+    end
+    local check=cfg.prebuy and S.prebuyCheck
+    if (S.remainderRetry and GetTime()<S.remainderRetry.expires)
+        or (check and ((check.completedAt and GetTime()-check.completedAt<=2)
+            or (not check.finished and GetTime()-check.t<15))) then return nil,"busy" end
     if S.autoSearch or S.watchSearch or S.liveCandidate or S.batchSearch or not throttleGate() then return nil,"busy" end
+    if manual == true and not canQuery() then return nil,"busy" end
     if C_AuctionHouse == nil then return nil,"auction API unavailable" end
     if S.lastScan and time() - S.lastScan < math.min(cfg.every, 60) then return nil,"a snapshot just completed" end
     local okN, n = pcall(C_AuctionHouse.GetNumReplicateItems)
     n = okN and math.floor(num(n) or 0) or 0
     if n > 0 and not S.replicateLearned then
-        S.manualSnapshotUntil = nil
+        S.manualSnapshotUntil, S.routineSince = nil, GetTime()
         dbg("replicate data present: n=" .. n .. " - harvesting, no new request")
         local request = {}
         S.replicateRequest, S.scanning = request, true
@@ -3701,6 +3710,7 @@ function requestReplicate()
         return nil,"snapshot request cooldown"
     end
     S.manualSnapshotUntil, S.lastRequest = nil, time()
+    S.routineSince=GetTime()
     local request = {}
     S.replicateRequest, S.scanning = request, true
     local ok, e = pcall(C_AuctionHouse.ReplicateItems)
@@ -4220,7 +4230,7 @@ local function processBrowseRows(rows, added, source)
             markDealGone(key, price)
         end
             do
-                local med = S.marketReference(key, t)
+                local med, refSource = S.marketReference(key, t)
                 local dealLinePx = nil
                 if not med then
                     why("no fresh market reference", key)
@@ -4232,6 +4242,21 @@ local function processBrowseRows(rows, added, source)
                     if price > dealLinePx then
                         S.noteAHDecision("discovery",price<=sell and "above AH ceiling at or below NPC payout" or "above AH ceiling",
                             key,nil,dealLinePx,price,med,qty)
+                        -- Screen rejected floors without buying them or spending a
+                        -- detail-search slot. Reference-price resale is optimistic.
+                        local proceeds=math.floor(med*(1-(cfg.cut or 0.05)))
+                        if qty>0 and price<proceeds then
+                            local net=proceeds-price-(depositPerUnit(key,true) or math.ceil(price*0.05))
+                            if net>0 and not select(3,S.salesPolicy(key,t)) then
+                                local stats=S.ahDecisions
+                                stats.aboveCapPotential=(stats.aboveCapPotential or 0)+1
+                                local ex=stats.aboveCapExample
+                                if not ex or t-ex.at>=60 then
+                                    stats.aboveCapExample={at=t,id=key,floor=price,ceiling=dealLinePx,reference=med,
+                                        source=refSource,net=net,npcNet=sell-price}
+                                end
+                            end
+                        end
                         why("not cheap enough", key, " (" .. fmtMoney(price) .. " vs line " .. fmtMoney(math.floor(dealLinePx)) .. " @" .. math.floor((1 - mult) * 100 + 0.5) .. "% off)")
                     end
                 end
@@ -4425,6 +4450,13 @@ do
                 local metric = stats.batchLanes[lane] or {count=0,total=0,max=0}
                 metric.count, metric.total, metric.max = metric.count + 1, metric.total + gap, math.max(metric.max, gap)
                 stats.batchLanes[lane] = metric
+                if not S.deepScan and not S.scanning and not S.harvestOwner and previous>(S.routineSince or -1) then
+                    stats.routineLanes=stats.routineLanes or {}
+                    local clean=stats.routineLanes[lane] or {count=0,total=0,max=0}
+                    clean.count,clean.total,clean.max=clean.count+1,clean.total+gap,math.max(clean.max,gap)
+                    stats.routineLanes[lane]=clean
+                    db.routineRevisits=stats.routineLanes
+                end
             end
             S.batchChecked[id] = completedAt
             S.noteRevisit(id)
@@ -4519,7 +4551,7 @@ local function sweepQuery()
     if not canQuery() then return end
     if C_AuctionHouse == nil then return end
     if S.manualSnapshotUntil then
-        local started, reason = requestReplicate()
+        local started, reason = requestReplicate(true)
         if started then printf("queued full snapshot started.") return end
         if reason ~= "busy" then
             S.manualSnapshotUntil = nil
@@ -4734,6 +4766,7 @@ local deepSend, deepNext, deepMore
 local function deepAbort(say)
     local d = S.deepScan
     S.deepScan = nil
+    if d then S.routineSince=GetTime() end
     if d and d.ticker then d.ticker:Cancel() end
     if say then printf("deep scan aborted - the auction house closed.") end
     updateScanPage()
@@ -4747,6 +4780,7 @@ deepNext = function()
         local secs = math.floor(GetTime() - (d.started or GetTime()) + 0.5)
         db.lastDeepScan = time()
         S.deepScan = nil
+        S.routineSince=GetTime()
         if d.ticker then d.ticker:Cancel() end
         updateScanPage()
         printf("|cffffd100Deep scan done|r: %s rows across %d categories in %ds - the book is primed.",
@@ -4939,6 +4973,7 @@ end
 local stopRelisting -- forward: defined with the batch-relist block below
 
 local function stopSweeping()
+    S.routineSince=GetTime()
     S.remainderRetry = nil
     observeQueryPressure(false)
     S.sweepWake = nil
@@ -6478,6 +6513,9 @@ SlashCmdList.FOREVERSNIPER = function(msg)
             local metric = ss.batchLanes and ss.batchLanes[lane]
             if metric then printf("%s batch revisit mean/max %.2f/%.2fs (%d repeats).", lane,
                 metric.total / math.max(1, metric.count), metric.max, metric.count) end
+            local routine=ss.routineLanes and ss.routineLanes[lane]
+            if routine then printf("%s routine-only revisit mean/max %.2f/%.2fs (%d repeats; excludes intervals crossing deep/full scans or stops).",
+                lane,routine.total/routine.count,routine.max,routine.count) end
         end
         printf("targeted list: %s. /fsn targeted on|off", S.targetedStatus())
         printf("prebuy new-search test: %s; timing evidence in /fsn diagnostics. No server snapshot age is available.", cfg.prebuy and "on (two presses)" or "off (normal one-press)")
@@ -6781,6 +6819,10 @@ SlashCmdList.FOREVERSNIPER = function(msg)
     elseif cmd == "why" then
         local ah=S.ahDecisions or db.ahDecisions
         if ah then
+            local ex=ah.aboveCapExample
+            printf("Above-ceiling observations with positive one-unit reference margin and qualifying sales: %d (not validated offers).",ah.aboveCapPotential or 0)
+            if ex then printf("Example item %d: floor %dc, ceiling %dc, reference %.0fc (%s), net %.0fc after cut/deposit, NPC net %.0fc.",
+                ex.id,ex.floor,ex.ceiling,ex.reference,ex.source or "unknown source",ex.net,ex.npcNet) end
             printf("AH candidate outcomes since %s%s (repeat observations, not distinct listings):",
                 date("%m-%d %H:%M",ah.since), S.ahDecisions and "" or " [last saved session]")
             local keys={}
@@ -6886,7 +6928,7 @@ SlashCmdList.FOREVERSNIPER = function(msg)
         end
 
     elseif cmd == "scan" then
-        local started, reason = requestReplicate()
+        local started, reason = requestReplicate(true)
         if started then printf("snapshot requested or cached snapshot queued for learning.")
         elseif reason=="busy" then
             S.manualSnapshotUntil = S.manualSnapshotUntil or GetTime()+30

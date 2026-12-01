@@ -8,7 +8,9 @@ you can choose to buy. TradeSkillMaster is not required.
 
 `/fsn scan` requests a full snapshot. If an item search or the shared throttle
 is busy, one manual request can wait up to 30 seconds for a ready slot. A
-focused deal, purchase, prepared sell form or cooldown still takes precedence.
+focused deal keeps its five-second Buy window. After that window an explicit
+scan may proceed; background snapshots still yield to focus. Purchases,
+prebuy/retry windows, prepared sell forms, readiness and cooldowns take precedence.
 The full scan reads client indices `0..N-1`, groups changed items once, and
 uses the same discovery rules as browse before updating the price book. Only
 complete live item tiers can validate a purchase, including a bulk dump.
@@ -404,6 +406,13 @@ ceiling/profit rejection arithmetic in copper. Ceiling misses illustrate one uni
 summary estimates use reported volume (not guaranteed cheap stock), and live
 validation examples use the actual rejected tier prefix. One example per reason
 is retained and refreshed at most once a minute.
+
+`/fsn why` also counts above-ceiling observations that would have a positive
+one-unit margin at the reference price after cut and deposit, with qualifying
+regional sales. The example includes the reference source. It does not request
+tiers, check actual resale depth, approve a purchase or change the ceiling.
+`/fsn status` separates routine-only batch revisits from wall-clock revisits:
+the routine-only numbers exclude intervals crossing deep/full scans or stops.
 
 **Dump classification.** The complete commodity results must show at least 100 purchasable units in
 the selected lot, all priced at or below 40% of its reference, in a crowded
