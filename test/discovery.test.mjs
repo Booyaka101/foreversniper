@@ -178,6 +178,41 @@ test('one copper total vendor profit is admitted despite legacy 50s and AH floor
   assert(#admitted==1 and admitted[1].sweep.kind=='vendor' and admitted[1].sweep.profit==1)
 `));
 
+test('300c NPC payout does not raise a 210c AH ceiling; a 299c listing remains vendor eligible', () => salesCheck(`
+  salesFeed(); market(); values.dbmarket=300; values.dbregionsaleavg=300
+  db.vendorVerified={['123']=300}
+  observe(300,12)
+  assert(not S.liveCandidates and not db.ahDecisions.counts['admission: profit'])
+  local key='discovery: above AH ceiling at or below NPC payout'
+  local e=db.ahDecisions.examples[key]
+  assert(e.floor==300 and e.reference==300 and e.ceiling==210 and e.units==1 and e.reportedQty==12)
+  assert(e.cut==15 and e.deposit==2 and e.net==-17 and e.basis=='one-unit illustration')
+  observe(299,1)
+  assert(S.liveCandidates[123].kind=='vendor' and not S.liveCandidates[123].ahExit)
+  assert(db.ahDecisions.counts[key]==2 and db.ahDecisions.examples[key]==e)
+  complete(299,1,300,20); assert(admitted[1].sweep.profit==1)
+`));
+
+test('a discount inside the AH ceiling still qualifies independently of the NPC payout', () => salesCheck(`
+  salesFeed(); market(); values.dbmarket=300; values.dbregionsaleavg=300; cfg.sales=false; cfg.profit=1
+  db.vendorVerified={['123']=100}
+  observe(200,1); assert(S.liveCandidates[123].kind=='market' and S.liveCandidates[123].line==210)
+  complete(200,1,300,1); assert(admitted[1].sweep.kind=='market' and admitted[1].sweep.profit==82)
+`));
+
+test('profit rejection examples distinguish the optimistic summary gate from actual complete-tier economics', () => salesCheck(`
+  salesFeed(); market(); cfg.sales=false; cfg.profit=150
+  values.dbmarket=300; values.dbregionsaleavg=300
+  observe(200,1)
+  local admission=db.ahDecisions.examples['admission: profit']
+  assert(admission.basis=='summary estimate' and admission.gateNet==85 and admission.net==83)
+  observe(200,50);complete(200,1,225,49)
+  local live=db.ahDecisions.examples['validation: profit']
+  assert(live.basis=='complete tiers' and live.units==1 and live.floor==200 and live.ceiling==210)
+  assert(live.reference==300 and live.resale==224 and live.cut==12 and live.deposit==2 and live.net==10)
+  assert(not live.reportedQty and not live.gateNet)
+`));
+
 test('merchant updates learn newly sold stack payouts per unit without waiting to reopen', () => check(`
   local callback
   C_Timer={After=function(_,fn) assert(not callback);callback=fn end}
