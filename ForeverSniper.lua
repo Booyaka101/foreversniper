@@ -3881,6 +3881,12 @@ local SCAN_CATEGORIES = {
     { name = "Gems",         classID = 3, priority = 2 },
     { name = "Enhancements", classID = 8, priority = 2 },
 }
+if WOW_PROJECT_CAMELOT and WOW_PROJECT_ID == WOW_PROJECT_CAMELOT then
+    -- On Forever, 3 and 8 are obsolete Jewelry and Generic, not retail's
+    -- Gems and Enhancements. The same table drives discovery and deep pages.
+    SCAN_CATEGORIES[3] = {name="Reagents", classID=5, priority=2}
+    SCAN_CATEGORIES[4] = {name="Miscellaneous", classID=15, priority=2}
+end
 local rotationList, rotationIndex = {}, 0
 do
     local weights, total = {}, 0
@@ -4590,7 +4596,7 @@ local function sweepQuery()
         and (not S.stockRefreshAt or GetTime() - S.stockRefreshAt >= 5)
         and not (S.liveCandidate or S.autoSearch or S.watchSearch) then
         S.stockRefreshAt = GetTime()
-        if S.requestSellingOwned() then return end
+        if S.requestSellingOwned(nil,true) then return end
     end
     for _, field in ipairs({"liveCandidate", "autoSearch", "watchSearch"}) do
         local owner = S[field]
@@ -5120,7 +5126,7 @@ do
         return true
     end
 
-    function S.requestSellingOwned(beforeQuery)
+    function S.requestSellingOwned(beforeQuery, stockRefresh)
         if not S.ahOpen then return false, "open the Auction House first" end
         if S.nativeSellActive() then return false, "native sell form prepared; finish or clear it first" end
         if S.snipePending or db.unsettledPurchase then return false, "purchase unresolved; check /fsn purchase" end
@@ -5128,7 +5134,11 @@ do
             return false, "purchase or inspection busy"
         end
         if S.scanning or S.harvestOwner or S.harvestTicker then return false, "snapshot busy" end
-        if S.autoSearch or S.watchSearch or S.liveCandidate or S.deepScan or S.batchSearch then return false, "scanner search busy" end
+        local deep=S.deepScan
+        -- A stock-only refresh has its own results event. It can use a
+        -- paced slot between deep pages without replacing the browse list.
+        local betweenPages=stockRefresh and not beforeQuery and deep and (deep.wantsPage or deep.needsSend)
+        if S.autoSearch or S.watchSearch or S.liveCandidate or (deep and not betweenPages) or S.batchSearch then return false, "scanner search busy" end
         local ready, reason = throttleGate()
         if not ready then return false, reason == "unavailable" and "auction readiness unavailable" or "auction throttle busy" end
         if not (C_AuctionHouse and C_AuctionHouse.QueryOwnedAuctions) then return false, "owned query API unavailable" end
