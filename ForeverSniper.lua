@@ -1420,8 +1420,8 @@ local nameByKey = {}
 
 local function nameOf(itemID, link)
     if nameByKey[itemID] then return nameByKey[itemID] end
-    if link then
-        local ok, name = pcall(anyGetItemInfo, link)
+    if link or itemID then
+        local ok, name = pcall(anyGetItemInfo, link or itemID)
         if ok and type(name) == "string" then
             nameByKey[itemID] = strlower(name)
             return nameByKey[itemID]
@@ -1629,7 +1629,7 @@ local function buildConfirm()
     f:SetSize(440, 240)
     f:SetPoint("CENTER")
     f:SetClampedToScreen(true)
-    tinsert(UISpecialFrames, "ForeverSniperConfirm")
+    if UISpecialFrames then table.insert(UISpecialFrames, "ForeverSniperConfirm") end
     f:SetMovable(true)
     f:EnableMouse(true)
     f:RegisterForDrag("LeftButton")
@@ -3125,10 +3125,9 @@ local function buildFeed()
     feedFrame:SetMovable(true)
     feedFrame:EnableMouse(true)
     feedFrame:RegisterForDrag("LeftButton")
-    tinsert(UISpecialFrames, "ForeverSniperFeed") -- ESC closes the feed
+    if UISpecialFrames then table.insert(UISpecialFrames, "ForeverSniperFeed") end
     -- Closing this window is temporary; it opens again on the next AH visit.
     feedFrame:SetClampedToScreen(true)
-    feedFrame:SetScript("OnShow", function() refreshFeed() end)
     feedFrame:SetScript("OnDragStart", feedFrame.StartMoving)
     feedFrame:SetScript("OnDragStop", feedFrame.StopMovingOrSizing)
     local bg = feedFrame:CreateTexture(nil, "BACKGROUND")
@@ -3302,6 +3301,7 @@ local function buildFeed()
     feedStatus:SetJustifyH("LEFT")
     feedStatus:SetTextColor(0.55, 0.55, 0.6)
     feedStatus:SetText("|cff888888the sweep starts when the auction house opens - deals land here, best profit first.|r")
+    feedFrame:SetScript("OnShow", function() refreshFeed() end)
 end
 local function alertDeal(tier, itemID, link, unit, market, sweep, isNew)
     -- cosmetic functions are pcall'd: a sound/flash/toast failure must
@@ -3477,6 +3477,7 @@ end
 -- The scan ------------------------------------------------------------------------
 
 function S.stopSnapshot()
+    S.manualSnapshotUntil = nil
     local ticker = S.harvestTicker
     S.harvestTicker, S.scanning, S.replicateRequest, S.deepScanPending = nil, false, nil, nil
     S.harvestOwner, S.harvestProgress = nil, nil
@@ -3515,7 +3516,7 @@ local function completeScan(reason)
     -- One-time record of the return shape, so a future beta change is visible.
     if not db.shape then
         local ok, a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18 =
-            pcall(C_AuctionHouse.GetReplicateItemInfo, 1)
+            pcall(C_AuctionHouse.GetReplicateItemInfo, 0)
         if ok then
             local shape = {}
             local vals = { a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18 }
@@ -3537,19 +3538,7 @@ local function completeScan(reason)
     local t = time()
     local firstScan = S.prevList == nil
     local curMins, curSeen = {}, {}
-    local depth = {}     -- itemID -> { {unit=, count=}, ... } every priced listing
-    local cands = {}     -- new listings this scan (details for the alert pass)
-
-    -- Layout: the Forever client returns [3]=count, [10]=buyout, [17]=itemID,
-    -- [18]=loaded-flag, link via GetReplicateItemLink (Auctionator's live-proven
-    -- positions on this client); retail lineage is 1=itemID, 7=count, 8=link,
-    -- 9=quality, 14=buyout. Detect once from row 1, parse accordingly.
-    local foreverLayout = false
-    do
-        local okP, q1,q2,q3,q4,q5,q6,q7,q8,q9,q10,q11,q12,q13,q14,q15,q16,q17,q18 =
-            pcall(C_AuctionHouse.GetReplicateItemInfo, 1)
-        if okP and num(q17) and num(q17) > 0 then foreverLayout = true end
-    end
+    local quantities, changed = {}, {}
 
     -- Auctionator's ProcessBatch shape: the analysis tail is finishScan, the
     -- rows are harvested 250 at a time so a 3k-listing server never freezes
@@ -3559,110 +3548,11 @@ local function completeScan(reason)
     local function finishScan()
     if S.harvestOwner ~= owner then return end
 
-    -- Market deals: a new listing below the trusted reference's deal ceiling. The
-    -- whole depth under that line is swept (every unit of every cheap listing,
-    -- so stackables come as one lot), and the deal only fires if the estimated
-    -- resale profit - market after the AH cut, minus cost - clears the floor.
-    local deals = 0
-    do -- Trusted references can qualify candidates on the first full snapshot.
-        local vendorChecked = {}
-        for _, c in ipairs(cands) do
-            if not db.blacklist[c.id] and not vendorChecked[c.id] then
-                vendorChecked[c.id] = true
-                local payout = vendorOf(c.id, true)
-                if payout > 1 and curMins[c.id] and curMins[c.id] < payout then
-                    local units, cost = 0, 0
-                    for _, lot in ipairs(depth[c.id] or {}) do
-                        if lot.unit < payout then
-                            units, cost = units + lot.count, cost + lot.unit * lot.count
-                        end
-                    end
-                    local profit = payout * units - cost
-                    if profit >= 1 then
-                        fireAlert("vendor", c.id, c.link, curMins[c.id], payout,
-                            {units=units,cost=cost,profit=profit,line=payout-1})
-                    end
-                end
-            end
-            if not db.blacklist[c.id] and c.unit >= cfg.minUnit then
-                local med = S.marketReference(c.id, t)
-                local lineR = med and dealLine(med, c.id) or nil
-                if med and med >= cfg.minUnit and lineR and c.unit <= lineR then
-                    local line = lineR
-                    -- exact overhang: units listed ABOVE the deal line queue
-                    -- ahead of the relist; too many means a slow flip
-                    local overhangUnits = 0
-                    for _, L in ipairs(depth[c.id] or {}) do
-                        if L.unit > line then overhangUnits = overhangUnits + L.count end
-                    end
-                    local q = qualityOf(c.id)
-                    local maxOver = cfg.overhang or 0
-                    local stackableR = infoOf(c.id).stackable
-                    if stackableR == false then
-                        -- stackables-only mode
-                    elseif stackableR == nil or q == -1 then
-                        requestItemLoad(c.id) -- uncached: passes next scan
-                    elseif q < (cfg.quality or 1) then
-                        dbg("skip " .. c.id .. ": quality " .. q .. " below bar, not a clean relist")
-                    elseif maxOver > 0 and overhangUnits > maxOver then
-                        dbg("skip " .. c.id .. ": " .. overhangUnits .. " units sit above the line, relist would queue")
-                    else
-                        local units, cost = 0, 0
-                        for _, L in ipairs(depth[c.id] or {}) do
-                            if L.unit <= line then
-                                units = units + L.count
-                                cost = cost + L.count * L.unit
-                            end
-                        end
-                        if units > 0 then
-                            local profit = math.floor(units * med * (1 - cfg.cut) - cost)
-                            if profit >= cfg.profit then
-                                fireAlert("market", c.id, c.link, c.unit, med,
-                                    { units = units, cost = cost, profit = profit, line = line }, true)
-                                deals = deals + 1
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    local rows = {}
+    for id in pairs(changed) do
+        rows[#rows+1] = {itemKey={itemID=id}, minPrice=curMins[id], totalQuantity=quantities[id]}
     end
-
-    -- Watch rules: absolute price, no history needed, fires even on scan one.
-    -- Swept against the rule's own ceiling the same way, so a stack of cheap
-    -- cloth reads as one lot, but no profit guess - the rule IS the decision.
-    if next(db.watch) ~= nil then
-        rebuildWatch()
-        for _, c in ipairs(cands) do
-            if not db.blacklist[c.id] then
-                local w = watchByID[c.id]
-                if not w and next(watchByName) then
-                    local name = nameOf(c.id, c.link)
-                    if name then
-                        w = watchByName[name]
-                        if w then
-                            db.watch[tostring(c.id)] = w
-                            db.watch["n:" .. name] = nil
-                        end
-                    end
-                end
-                local ceiling = w and watchMaxFor(c.id, w)
-                if ceiling and c.unit <= ceiling then
-                    local units, cost = 0, 0
-                    for _, L in ipairs(depth[c.id] or {}) do
-                        if L.unit <= ceiling then
-                            units = units + L.count
-                            cost = cost + L.count * L.unit
-                        end
-                    end
-                    if units == 0 then units, cost = c.count or 1, c.unit end
-                    fireAlert("watch", c.id, c.link, c.unit, nil,
-                        { units = units, cost = cost, line = ceiling })
-                    deals = deals + 1
-                end
-            end
-        end
-    end
+    S.processSnapshotRows(rows)
 
     -- Learn last so this scan's own deals cannot drag the median toward themselves.
     if S.harvestOwner ~= owner then return end
@@ -3677,12 +3567,12 @@ local function completeScan(reason)
     S.replicateLearned = true
     S.harvestOwner, S.harvestProgress = nil, nil
 
-    if not cfg.quiet and (firstScan or deals > 0) then
+    if not cfg.quiet and (firstScan or #rows > 0) then
         if firstScan then
             printf("scan 1 done: %d listings, %d items learned. Verified TSM references are live; local fallback needs %d time-spaced observations.",
                 n, db.stats.book, cfg.armAfter)
         else
-            printf("scan %d: %d listings, %d new, %d deal%s.", S.scansDone, n, #cands, deals, deals == 1 and "" or "s")
+            printf("scan %d: %d listings; %d changed items evaluated.", S.scansDone, n, #rows)
         end
     end
 
@@ -3697,26 +3587,19 @@ local function completeScan(reason)
         local step = 0
         while rowIndex < n and step < 250 do
             if S.harvestOwner ~= owner then return end
-            rowIndex = rowIndex + 1
             local i = rowIndex
+            rowIndex = rowIndex + 1 -- client rows are 0..n-1; progress is a count
             local ok, a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18 =
                 pcall(C_AuctionHouse.GetReplicateItemInfo, i)
             if S.harvestOwner ~= owner then return end
             if not ok then
                 err("replicate:" .. i, a1)
             else
-                local itemID, count, buyout, link, quality
-                if foreverLayout then
+                local itemID, count, buyout
+                if num(a17) and a17 > 0 then
                     itemID, count, buyout = num(a17), num(a3), num(a10)
-                    if C_AuctionHouse.GetReplicateItemLink then
-                        local okL, l = pcall(C_AuctionHouse.GetReplicateItemLink, i)
-                        if S.harvestOwner ~= owner then return end
-                        if okL and type(l) == "string" then link = l end
-                    end
-                    -- no quality field in this layout; the alert filter tolerates nil
                 else
-                    itemID, count, buyout, quality = num(a1), num(a7), num(a14), num(a9)
-                    link = type(a8) == "string" and a8 or nil
+                    itemID, count, buyout = num(a1), num(a7), num(a14)
                 end
                 if itemID and itemID > 0 and count and count >= 1 and buyout and buyout > 0 then
                     local unit = math.floor(buyout / count)
@@ -3725,12 +3608,10 @@ local function completeScan(reason)
                     if not curMins[itemID] or unit < curMins[itemID] then
                         curMins[itemID] = unit
                     end
-                    local dl = depth[itemID]
-                    if not dl then dl = {}; depth[itemID] = dl end
-                    dl[#dl + 1] = { unit = unit, count = count }
+                    quantities[itemID] = (quantities[itemID] or 0) + count
                     local isNew = firstScan or curSeen[mk] > (S.prevList[mk] or 0)
                     if isNew then
-                        cands[#cands + 1] = { id = itemID, link = link, unit = unit, q = quality }
+                        changed[itemID] = true
                     end
                 end
             end
@@ -3770,16 +3651,18 @@ end
 local SCAN_COOLDOWN = 15 * 60
 
 function requestReplicate()
-    if not cfg.enabled or not S.ahOpen or S.scanning or S.harvestOwner or S.harvestTicker or S.deepScan then return end
-    if focusedDeal() then return end
-    if S.nativeSellActive() then return end
-    if S.snipePending or db.unsettledPurchase or S.pending or S.buying or S.quote
-        or S.autoSearch or S.watchSearch or S.liveCandidate or S.batchSearch or not throttleGate() then return end
-    if C_AuctionHouse == nil then return end
-    if S.lastScan and time() - S.lastScan < math.min(cfg.every, 60) then return end
+    if not cfg.enabled or not S.ahOpen then return nil,"scanner disabled or AH closed" end
+    if S.scanning or S.harvestOwner or S.harvestTicker or S.deepScan then return nil,"scan already active" end
+    if focusedDeal() then return nil,"a deal is focused" end
+    if S.nativeSellActive() then return nil,"native sell form prepared" end
+    if S.snipePending or db.unsettledPurchase or S.pending or S.buying or S.quote then return nil,"purchase or inspection active" end
+    if S.autoSearch or S.watchSearch or S.liveCandidate or S.batchSearch or not throttleGate() then return nil,"busy" end
+    if C_AuctionHouse == nil then return nil,"auction API unavailable" end
+    if S.lastScan and time() - S.lastScan < math.min(cfg.every, 60) then return nil,"a snapshot just completed" end
     local okN, n = pcall(C_AuctionHouse.GetNumReplicateItems)
     n = okN and math.floor(num(n) or 0) or 0
     if n > 0 and not S.replicateLearned then
+        S.manualSnapshotUntil = nil
         dbg("replicate data present: n=" .. n .. " - harvesting, no new request")
         local request = {}
         S.replicateRequest, S.scanning = request, true
@@ -3791,9 +3674,9 @@ function requestReplicate()
     end
     if S.lastRequest and time() - S.lastRequest < SCAN_COOLDOWN then
         dbg("request cooldown: " .. (time() - S.lastRequest) .. "s since last, waiting for the event or other data")
-        return
+        return nil,"snapshot request cooldown"
     end
-    S.lastRequest = time()
+    S.manualSnapshotUntil, S.lastRequest = nil, time()
     local request = {}
     S.replicateRequest, S.scanning = request, true
     local ok, e = pcall(C_AuctionHouse.ReplicateItems)
@@ -3804,7 +3687,7 @@ function requestReplicate()
         -- its cooldown, and never retire an owner installed by a callback.
         if S.replicateRequest == request then S.replicateRequest, S.scanning = nil, false end
         recordGate("snapshot", "request failed", nil)
-        return
+        return nil,"snapshot API request failed"
     end
     after(20, function()
         if S.replicateRequest ~= request or not S.scanning then return end
@@ -4229,6 +4112,7 @@ end
 
 local function processBrowseRows(rows, added, source)
     rebuildWatch()
+    local snapshot = source == "full snapshot"
     -- each page arrives as EVERY result so far: walk only the rows we have
     -- not seen yet (a fresh result set resets browseRecorded before the call)
     -- the gate log ACCUMULATES across the result set: an added page with no
@@ -4254,7 +4138,7 @@ local function processBrowseRows(rows, added, source)
         local qty = num(r.totalQuantity) or 0
         if key and price and price > 0 then
             mins[key] = price
-            if qty and qty > 0 then
+            if not snapshot and qty > 0 then
                 noteStack(key, qty)
                 trackSold(key, qty, time())
             end
@@ -4286,6 +4170,14 @@ local function processBrowseRows(rows, added, source)
         -- row - fixed prices, "under vendor" and "under DE value" modes.
         -- This is what makes hits constant instead of rotation-limited.
         local wr = watchByID[key]
+        if snapshot and not wr and watchByName and next(watchByName) then
+            local name = nameOf(key)
+            wr = name and watchByName[name]
+            if wr then
+                db.watch[tostring(key)], db.watch["n:" .. name] = wr, nil
+                rebuildWatch()
+            end
+        end
         -- if a watch rule exists in db but the index is stale (just set),
         -- rebuild on the spot - watch rules must fire IMMEDIATELY, not on
         -- the next sweep rotation
@@ -4300,7 +4192,7 @@ local function processBrowseRows(rows, added, source)
         end
         -- cheapest sort shows the true floor: open deals on this item priced
         -- above it are dead (the cheap ones got bought) - mark them gone
-        if S.sweepStats.lastSort == "cheapest" then
+        if not snapshot and S.sweepStats.lastSort == "cheapest" then
             markDealGone(key, price)
         end
             do
@@ -4319,7 +4211,7 @@ local function processBrowseRows(rows, added, source)
                 end
                 if key == 4338 then
                 end
-                absorbTrack(key, med ~= nil and dealLinePx ~= nil and price <= dealLinePx, t)
+                if not snapshot then absorbTrack(key, med ~= nil and dealLinePx ~= nil and price <= dealLinePx, t) end
                 if med and med >= cfg.minUnit and dealLinePx and price <= dealLinePx and price >= 1 then
                     -- listability gates: verifiable quality (uncached items get a
                     -- load request and pass on the NEXT sweep - the client caches
@@ -4349,8 +4241,14 @@ local function processBrowseRows(rows, added, source)
             end
         end
     end
-    if next(mins) then mergeIntoBook(mins, t) end
-    S.browseRecorded = #rows
+    if not snapshot then
+        if next(mins) then mergeIntoBook(mins, t) end
+        S.browseRecorded = #rows
+    end
+end
+
+function S.processSnapshotRows(rows)
+    processBrowseRows(rows, false, "full snapshot")
 end
 
 do
@@ -4559,6 +4457,10 @@ do
 end
 
 local function sweepQuery()
+    if S.manualSnapshotUntil and GetTime() >= S.manualSnapshotUntil then
+        S.manualSnapshotUntil = nil
+        printf("snapshot queue expired after 30s; /fsn status shows current activity.")
+    end
     if S.snipePending or S.pending or S.buying then return end
     if S.batchSearch and GetTime() - S.batchSearch.t >= 5 then
         S.failBatch("summary timed out; individual fallback")
@@ -4590,6 +4492,14 @@ local function sweepQuery()
     end
     if not canQuery() then return end
     if C_AuctionHouse == nil then return end
+    if S.manualSnapshotUntil then
+        local started, reason = requestReplicate()
+        if started then printf("queued full snapshot started.") return end
+        if reason ~= "busy" then
+            S.manualSnapshotUntil = nil
+            printf("queued snapshot not started: %s.", reason)
+        end
+    end
     if (cfg.maxStock > 0 or next(db.stockLimits) or (cfg.sales == true and cfg.tsm ~= false))
         and (not S.sellingOwnedUpdated or GetTime() - S.sellingOwnedUpdated > 15)
         and (not S.stockRefreshAt or GetTime() - S.stockRefreshAt >= 5)
@@ -5291,7 +5201,7 @@ do
             frame:RegisterForDrag("LeftButton")
             frame:SetScript("OnDragStart", frame.StartMoving)
             frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
-            tinsert(UISpecialFrames, "ForeverSniperSelling")
+            table.insert(UISpecialFrames, "ForeverSniperSelling")
             local bg = frame:CreateTexture(nil, "BACKGROUND")
             bg:SetAllPoints() bg:SetColorTexture(0.05, 0.05, 0.07, 0.97)
             frame.heading = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -6944,9 +6854,13 @@ SlashCmdList.FOREVERSNIPER = function(msg)
         end
 
     elseif cmd == "scan" then
-        if not S.ahOpen then printf("open the auction house window first.")
-        elseif requestReplicate() then printf("snapshot requested or cached snapshot queued for learning.")
-        else printf("snapshot not started: scanner busy, disabled, throttled or on cooldown. /fsn status shows progress.") end
+        local started, reason = requestReplicate()
+        if started then printf("snapshot requested or cached snapshot queued for learning.")
+        elseif reason=="busy" then
+            S.manualSnapshotUntil = S.manualSnapshotUntil or GetTime()+30
+            S.wakeSweep()
+            printf("snapshot queued for the next available search slot (up to 30s).")
+        else printf("snapshot not started: %s.", reason) end
 
     elseif cmd == "pop" then
         cfg.popup = not cfg.popup

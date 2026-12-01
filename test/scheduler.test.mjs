@@ -112,6 +112,17 @@ test('liquidity adds a bounded priority boost without starving older candidates'
   assert(S.candidatePriority({id=2,t=now-8})>S.candidatePriority({id=1,t=now,profit=1000000000}))
 `));
 
+test('a manual snapshot waits for a ready slot, expires, and does not override a hard blocker', () => check(`
+  local started=0
+  requestReplicate=function() started=started+1; S.manualSnapshotUntil=nil; return true end
+  S.manualSnapshotUntil=now+30; ready=false; sweepQuery(); assert(started==0)
+  ready=true; sweepQuery(); assert(started==1 and #queries==0 and not S.manualSnapshotUntil)
+  S.manualSnapshotUntil=now; sweepQuery(); assert(started==1 and not S.manualSnapshotUntil)
+  complete(); now=now+2
+  requestReplicate=function() return nil,'snapshot request cooldown' end
+  S.manualSnapshotUntil=now+30; sweepQuery(); assert(not S.manualSnapshotUntil)
+`));
+
 test('hardware-origin remainder recovery forces a new search ahead of focus and discovery debt', () => check(`
   local retry={id=456,expires=110}
   S.remainderRetry=retry
