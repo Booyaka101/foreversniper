@@ -396,8 +396,16 @@ The quote is checked against that payout before confirmation. `/fsn vendor`
 shows the count of verified NPC payouts. Discovery learns from single-item
 native sell-price tooltips when available, and from actual merchant buybacks.
 
-**Dump classification.** A browse summary cannot establish a bulk discount.
-The complete commodity results must show at least 100 purchasable units in
+**Independent ceilings and diagnostics.**
+The AH discovery ceiling uses only the resale reference and configured discount.
+A merchant payout never raises it; a below-vendor listing can qualify separately
+for a vendor exit. `/fsn why` and the saved trace reader include sampled AH
+ceiling/profit rejection arithmetic in copper. Ceiling misses illustrate one unit,
+summary estimates use reported volume (not guaranteed cheap stock), and live
+validation examples use the actual rejected tier prefix. One example per reason
+is retained and refreshed at most once a minute.
+
+**Dump classification.** The complete commodity results must show at least 100 purchasable units in
 the selected lot, all priced at or below 40% of its reference, in a crowded
 market. Smaller lots use the ordinary competition limit. `/fsn why` reports
 AH candidate outcomes, including admission and validation rejections and

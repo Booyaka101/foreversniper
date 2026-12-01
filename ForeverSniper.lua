@@ -736,8 +736,8 @@ end
 -- thresh finally tunes the sweep (it silently did nothing before):
 --   /fsn thresh 50 -> cheap items fire at 50% of market, >100g items at 20%
 --   /fsn thresh 70 -> cheap items fire at 70% - easy mode, a lot more hits
--- The deal line still never falls below the vendor sell price.
-local function dealLine(med, itemID)
+-- This is the AH resale route only. Merchant flips have their own payout cap.
+local function dealLine(med)
     local base = num(cfg.threshold) or 0.7
     base = math.min(0.99, math.max(0.01, base))
     local mult
@@ -745,10 +745,7 @@ local function dealLine(med, itemID)
     elseif med > 1000000 then mult = math.max(base, 0.75)  -- >100g: at least 25% off
     elseif med > 100000 then mult = math.max(base, 0.65)   -- >10g: at least 35% off
     else mult = base end                                   -- cheap: exactly /fsn thresh
-    local line = mult * med
-    local vs = vendorOf(itemID)
-    if vs > line then line = vs end
-    return line, mult
+    return math.floor(mult * med), mult
 end
 
 -- TOOLTIP INTELLIGENCE: hover any item anywhere and the book talks - market
@@ -1278,7 +1275,13 @@ local function commodityPositionTerms(itemID, line, units, cost, market, kind, s
         resale = kind ~= "vendor" and competing and math.min(market, competing - 1) or market
         profit = math.floor(liveUnits * resale * (kind == "vendor" and 1 or (1 - (cfg.cut or 0.05))) - liveCost - reserve)
         if not num(profit) then return nil, "invalid" end
-        if profit < (kind == "vendor" and 1 or math.max(1, cfg.profit or 0)) then return nil, "profit" end
+        if profit < (kind == "vendor" and 1 or math.max(1, cfg.profit or 0)) then
+            if policy then
+                policy.profitExample={floor=first, prefixCeiling=line, units=liveUnits, cost=liveCost,
+                    reference=market, resale=resale, deposit=reserve, net=profit}
+            end
+            return nil, "profit"
+        end
     end
     return {units=liveUnits, cost=liveCost, reserve=reserve, walletCap=budget - reserve, profit=profit, first=first, resale=resale, kind=kind}
 end
@@ -1296,11 +1299,12 @@ function S.optimizedCommodityTerms(itemID, line, market, kind, snapshot)
     local policy = {allowance=allowance, budget=S.purchaseBudget(), sales=sales}
     -- Only fresh-history candidates reach this path. An empty order book never
     -- invents an exit price; the existing market reference remains the upper bound.
-    return ForeverSniperDepthOptimizer.choose(snapshot.tiers, math.floor(line), function(ceiling, lot)
+    local terms,reason=ForeverSniperDepthOptimizer.choose(snapshot.tiers, math.floor(line), function(ceiling, lot)
         local bulk = lot.units >= 100 and num(market) and ceiling <= 0.4 * math.min(market, sales and sales.average or market)
             and (cfg.overhang or 0) > 0 and lot.units + lot.competingUnits > cfg.overhang
         return commodityPositionTerms(itemID, ceiling, nil, nil, market, bulk and "dump" or "market", snapshot, lot, policy)
     end)
+    return terms,reason,reason=="profit" and policy.profitExample or nil
 end
 
 function S.remainderTerms(itemID, line, units, cost, market, kind, snapshot)
@@ -2480,9 +2484,9 @@ do
 end
 
 function S.chooseExit(id, candidate, snapshot)
-    local primary,reason=S.optimizedCommodityTerms(id,candidate.line,candidate.market,candidate.kind,snapshot)
+    local primary,reason,example=S.optimizedCommodityTerms(id,candidate.line,candidate.market,candidate.kind,snapshot)
     if candidate.kind=="market" or candidate.kind=="dump" then
-        S.noteAHDecision("validation",primary and ("selected "..primary.kind) or reason,id)
+        S.noteAHDecision("validation",primary and ("selected "..primary.kind) or reason,id,example,candidate.line)
     end
     local other=candidate.ahExit
     if not other or candidate.kind~="vendor" or candidate.prebuy or candidate.forceSearch and candidate.refresh then return primary,reason end
@@ -2493,9 +2497,9 @@ function S.chooseExit(id, candidate, snapshot)
         return primary,reason
     end
     ref=math.min(ref,other.market)
-    local line=math.min(other.line,(dealLine(ref,id)))
-    local ah,ahReason=S.optimizedCommodityTerms(id,line,ref,other.kind,snapshot)
-    S.noteAHDecision("overlap",not ah and (ahReason or "no eligible lot") or (primary and primary.profit>=ah.profit and "NPC won" or "AH won"),id)
+    local line=math.min(other.line,(dealLine(ref)))
+    local ah,ahReason,ahExample=S.optimizedCommodityTerms(id,line,ref,other.kind,snapshot)
+    S.noteAHDecision("overlap",not ah and (ahReason or "no eligible lot") or (primary and primary.profit>=ah.profit and "NPC won" or "AH won"),id,ahExample,line)
     if not ah then return primary,reason end
     if not primary then return ah end
     local winner=ah.profit>primary.profit and ah or primary
@@ -2504,7 +2508,7 @@ function S.chooseExit(id, candidate, snapshot)
     return winner
 end
 
-function S.noteAHDecision(stage, reason, id)
+function S.noteAHDecision(stage, reason, id, example, ceiling, price, reference, reportedQty, gateNet)
     -- One bounded set of aggregate counters per UI session. Saving it lets
     -- the desktop reader diagnose misses that never became purchase traces.
     local stats=S.ahDecisions
@@ -2525,6 +2529,25 @@ function S.noteAHDecision(stage, reason, id)
     local key=stage..": "..(reason or "no eligible lot")
     stats.counts[key]=(stats.counts[key] or 0)+1
     stats.lastItem[key]=id
+    if not example and (not num(price) or not num(reference) or not num(reportedQty) or not num(ceiling)) then return end
+    stats.examples=stats.examples or {}
+    local previous=stats.examples[key]
+    local now=time()
+    if previous and now-previous.at<60 then return end
+    if not example then
+        -- Summary volume spans all prices. For a ceiling miss illustrate one
+        -- unit; for an admission rejection reproduce the gate's quantity.
+        local units=gateNet and reportedQty or 1
+        local deposit=(depositPerUnit(id,true) or math.ceil(price*0.05))*units
+        example={floor=price,reportedQty=reportedQty,units=units,cost=price*units,reference=reference,
+            resale=reference,deposit=deposit,gateNet=gateNet,basis=gateNet and "summary estimate" or "one-unit illustration"}
+    end
+    local proceeds=math.floor(example.resale*example.units*(1-(cfg.cut or 0.05)))
+    example.cut=example.resale*example.units-proceeds
+    example.net=example.net or proceeds-example.cost-example.deposit
+    example.basis=example.basis or "complete tiers"
+    example.at,example.id,example.ceiling=now,id,ceiling
+    stats.examples[key]=example
 end
 
 function S.exitText(a)
@@ -2629,7 +2652,7 @@ quickBuy = function(r)
     local med = b and freshMedian(b.s, time(), (cfg.freshMins or 45) * 60, 1) or nil
     local line = r.line
     if not line or line <= 0 then
-        line = med and select(1, dealLine(med, r.itemID)) or nil
+        line = med and select(1, dealLine(med)) or nil
     end
     if not line or line <= 0 then
         printf("no deal line known for %s yet - click the row once to search it.", r.link or ("item " .. r.itemID))
@@ -3337,7 +3360,8 @@ local function fireAlert(kind, itemID, link, unit, market, sweep, isNew)
         return
     end
     if (kind == "market" or kind == "dump") and (not sweep or (num(sweep.profit) or 0) < math.max(1, cfg.profit or 0)) then
-        S.noteAHDecision("admission","profit",itemID)
+        S.noteAHDecision("admission","profit",itemID,nil,sweep and sweep.line,
+            sweep and unit,market,sweep and sweep.units,sweep and sweep.profit)
         recordGate("offer", "estimated net below floor", itemID)
         return
     end
@@ -3949,7 +3973,7 @@ local function nextAutoTarget(pool, cooldown)
         if pool and id and commodity == nil then requestItemLoad(id) end
         if id and not watchByID[id] and not db.blacklist[id] and commodity == true then
             local market = S.marketReference(id, now)
-            local line = market and dealLine(market, id)
+            local line = market and dealLine(market)
             local elapsed = GetTime() - (S.autoChecked[id] or -60)
             local eligible = market and market >= cfg.minUnit and line <= budget and elapsed >= (cooldown or 10)
             local info = eligible and infoOf(id)
@@ -4203,9 +4227,11 @@ local function processBrowseRows(rows, added, source)
                 elseif med < cfg.minUnit then
                     why("market under floor", key)
                 else
-                    dealLinePx = dealLine(med, key)
+                    local mult
+                    dealLinePx, mult = dealLine(med)
                     if price > dealLinePx then
-                        local _, mult = dealLine(med, key)
+                        S.noteAHDecision("discovery",price<=sell and "above AH ceiling at or below NPC payout" or "above AH ceiling",
+                            key,nil,dealLinePx,price,med,qty)
                         why("not cheap enough", key, " (" .. fmtMoney(price) .. " vs line " .. fmtMoney(math.floor(dealLinePx)) .. " @" .. math.floor((1 - mult) * 100 + 0.5) .. "% off)")
                     end
                 end
@@ -4231,7 +4257,7 @@ local function processBrowseRows(rows, added, source)
                     elseif not isNewListing(key, price) then
                         why("recently alerted at this price", key)
                     else
-                        local line = dealLine(med, key)
+                        local line = dealLinePx
                         local cost = qty * price
                         local est = math.floor(qty * med * (1 - cfg.cut) - cost)
                         fireAlert("market", key, nil, price, med,
@@ -6760,7 +6786,13 @@ SlashCmdList.FOREVERSNIPER = function(msg)
             local keys={}
             for key in pairs(ah.counts) do keys[#keys+1]=key end
             table.sort(keys,function(a,b) return ah.counts[a]>ah.counts[b] or (ah.counts[a]==ah.counts[b] and a<b) end)
-            for _,key in ipairs(keys) do printf("  %dx %s (last item %d)",ah.counts[key],key,ah.lastItem[key]) end
+            for _,key in ipairs(keys) do
+                printf("  %dx %s (last item %d)",ah.counts[key],key,ah.lastItem[key])
+                local e=ah.examples and ah.examples[key]
+                if e then printf("  sample %d (%s, copper): floor %.0f, AH ceiling %.0f, ref %.0f, exit %.0f; x%d cost %.0f, cut %.0f, deposit %.0f, net %.0f%s.",
+                    e.id,e.basis,e.floor,e.ceiling,e.reference,e.resale,e.units,e.cost,e.cut,e.deposit,e.net,
+                    e.gateNet and string.format(" (admission before deposit %.0f)",e.gateNet) or "") end
+            end
         end
         local g, reasons = recentGateReasons()
         if not g then
