@@ -138,9 +138,9 @@ the first check has no revisit interval, and counts include repeated items.
 Batches use automatic target opportunities after queued candidates, watches and
 due displayed-deal refreshes. Broad category discovery keeps its reserved slots
 to find unfamiliar items. On verified Normal Horde / Forever-EU, each broad batch
-first selects up to 75 eligible materials from the existing 101-material seed,
+first selects up to 40 eligible materials from the existing 101-material seed,
 oldest-check-first. The remaining slots go to the oldest eligible keys across the
-whole book, with at least 25 slots available for coverage. Unused priority capacity
+whole book, with at least 60 slots available for coverage. Unused priority capacity
 returns to coverage. The seed sets monitoring priority, not evidence of current
 sales, cheap listings or safe purchases. Other markets retain oldest-first rotation.
 No new mode or saved setting is required. All keys still need fresh references,
