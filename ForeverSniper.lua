@@ -4682,9 +4682,18 @@ local function sweepQuery()
     rebuildWatch()
     local watchKey, watchID, watchRule
     local targetSlot = cfg.targeted or (not discoveryDue and sweepCount % 4 ~= 0)
+    -- A borrowed category slot repays a category browse, not a batch. With
+    -- continuous validation work, protect a separate ordinary monitoring turn.
+    if not cfg.targeted and not discoveryDue and sweepCount % 4 == 2
+        and not S.manualSnapshotUntil and not S.remainderRetry and next(S.liveCandidates or {})
+        and S.startBatch() then
+        S.sweepStats.backlogBatches=(S.sweepStats.backlogBatches or 0)+1
+        return
+    end
     if not discoveryDue and (targetSlot or (not S.deepScan and not blizzardBrowseActive()
         and C_AuctionHouse.SendBrowseQuery)) then
-        local oldest
+        local oldest, bestAH, oldestScore, ahScore
+        local ahTurn=not cfg.targeted and not S.deepScan and sweepCount % 4 == 3
         for id, candidate in pairs(S.liveCandidates or {}) do
             if cfg.targeted and not targetedPool[id] and not watchByID[id] then
                 -- A mode change must not dispatch old broad-discovery candidates.
@@ -4692,10 +4701,20 @@ local function sweepQuery()
             elseif GetTime() - candidate.t >= 30 then
                 S.liveCandidates[id] = nil
                 recordGate("preparation", "expired before search", id)
-            elseif not oldest or S.candidatePriority(candidate) > S.candidatePriority(oldest)
-                or (S.candidatePriority(candidate) == S.candidatePriority(oldest) and candidate.id < oldest.id) then
-                oldest = candidate
+            else
+                local score=S.candidatePriority(candidate)
+                if not oldest or score>oldestScore or (score==oldestScore and id<oldest.id) then
+                    oldest,oldestScore=candidate,score
+                end
+                if ahTurn and (candidate.kind=="market" or candidate.kind=="dump" or candidate.ahExit)
+                    and (not bestAH or score>ahScore or (score==ahScore and id<bestAH.id)) then
+                    bestAH,ahScore=candidate,score
+                end
             end
+        end
+        if bestAH and bestAH~=oldest then
+            oldest=bestAH
+            S.sweepStats.ahPromotions=(S.sweepStats.ahPromotions or 0)+1
         end
         if oldest then
             -- Borrow only one discovery slot, then repay it before any more
@@ -6574,6 +6593,8 @@ SlashCmdList.FOREVERSNIPER = function(msg)
             ss.batchRevisitMax or 0, ss.batchRevisitCount or 0)
         printf("batch allocation: %d eligible; %d market-matched priority materials; up to %d reserved priority slots plus at least %d oldest-first slots per full broad batch. Unused priority slots return to coverage.",
             ss.batchEligible or 0, ss.batchPriorityEligible or 0, S.broadPrioritySlots, 100-S.broadPrioritySlots)
+        printf("backlog scheduling: %d broad batches; %d AH candidates moved ahead for live validation.",
+            ss.backlogBatches or 0,ss.ahPromotions or 0)
         for _, lane in ipairs({"priority", "coverage"}) do
             local metric = ss.batchLanes and ss.batchLanes[lane]
             if metric then printf("%s batch revisit mean/max %.2f/%.2fs (%d repeats).", lane,
