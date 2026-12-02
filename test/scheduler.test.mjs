@@ -648,6 +648,31 @@ test('batch revisit metrics exclude individual validation and do not invent a fi
   assert(S.sweepStats.batchRevisitTotal==3 and S.sweepStats.batchRevisitMax==3)
 `));
 
+test('a continuous vendor backlog leaves a batch slot and repays category discovery debt', () => batchCheck(`
+  submit=function() S.readBatch() end
+  for i=1,40 do
+    complete(); now=now+1
+    S.liveCandidates={[123]={id=123,t=now,kind="vendor",line=99,market=100}}
+    sweepQuery()
+  end
+  assert(count("batch")==10, "batches under load: "..count("batch"))
+  assert(count("browse")>=9 and count("target")>=19 and #queries==40)
+`));
+
+test('mixed backlog gives AH validation a turn without crowding out vendor checks or discovery', () => batchCheck(`
+  submit=function() S.readBatch() end
+  for i=1,40 do
+    complete(); now=now+1
+    S.liveCandidates={
+      [123]={id=123,t=now-15,kind="vendor"},
+      [124]={id=124,t=now,kind="vendor",ahExit={kind="market"}},
+    }
+    sweepQuery()
+  end
+  assert(count('target',124)==10 and S.sweepStats.ahPromotions==10)
+  assert(count('target',123)>=9 and count('batch')==10 and count('browse')>=9 and #queries==40)
+`));
+
 test('routine-only measurements exclude crossing a deep scan but retain its wall-clock gap', () => batchCheck(`
   db.book={[123]={s={100}}}
   assert(S.startBatch()); S.readBatch()

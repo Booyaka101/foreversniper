@@ -135,9 +135,13 @@ measures the interval between completed summaries for each requested item,
 including empty complete replies. It excludes individual validation events;
 the first check has no revisit interval, and counts include repeated items.
 
-Batches use automatic target opportunities after queued candidates, watches and
-due displayed-deal refreshes. Broad category discovery keeps its reserved slots
-to find unfamiliar items. On verified Normal Horde / Forever-EU, each broad batch
+Batches normally use spare monitoring slots. When validations stay queued,
+one turn per four routine turns is reserved for a broad batch when eligible.
+It uses the existing request budget and still yields to purchase protection and
+in-flight work. Broad category discovery keeps its own slots
+to find unfamiliar items. A different monitoring turn favors a waiting AH resale
+candidate (including a vendor comparison) over ordinary candidates. This only
+changes which item gets its live tiers checked first. On verified Normal Horde / Forever-EU, each broad batch
 first selects up to 40 eligible materials from the existing 101-material seed,
 oldest-check-first. The remaining slots go to the oldest eligible keys across the
 whole book, with at least 60 slots available for coverage. Unused priority capacity
