@@ -1,10 +1,160 @@
-# Forever Sniper
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+  <img alt="Forever Sniper" src=".github/assets/banner-light.svg" width="100%">
+</picture>
 
-Local auction deal finder for WoW: Forever. It learns prices from auction
-observations, validates complete live commodity tiers, and presents positions
-you can choose to buy. TradeSkillMaster is not required.
+<p align="center">
+  <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg"><img src=".github/assets/btn-1-light.svg" height="34" alt="Quick Start"></picture></a>
+  &nbsp;
+  <a href="#pipeline"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><img src=".github/assets/btn-2-light.svg" height="34" alt="Pipeline"></picture></a>
+  &nbsp;
+  <a href="https://github.com/Booyaka101/foreversniper/releases/tag/v0.6.50"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><img src=".github/assets/btn-3-light.svg" height="34" alt="Release v0.6.50"></picture></a>
+</p>
 
-## Scan scheduling
+<p align="center">
+  <a href="https://github.com/Booyaka101/foreversniper/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Booyaka101/foreversniper?style=flat-square&label=release&labelColor=181816&color=c24d2c"></a>
+  <a href="https://github.com/Booyaka101/foreversniper/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/foreversniper/ci.yml?branch=main&style=flat-square&label=ci&labelColor=181816&color=1f6f4a"></a>
+  <img alt="WoW Forever Interface 16001" src="https://img.shields.io/badge/wow_forever-16001-5c5a54?style=flat-square&labelColor=181816">
+  <img alt="Stack Lua and Node 22" src="https://img.shields.io/badge/stack-Lua_%2B_Node_22-5c5a54?style=flat-square&labelColor=181816">
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick Start</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#pipeline">Pipeline</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#commands">Commands</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#telemetry">Telemetry</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#reference">Reference</a>
+</p>
+
+Local auction deal finder for WoW: Forever. It learns prices from auction observations, validates complete live commodity tiers, and presents positions you can choose to buy. TradeSkillMaster is not required.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.svg">
+  <img alt="Forever Sniper slash commands and desktop trace reader demo" src=".github/assets/demo-light.svg" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+<a id="quick-start"></a>
+
+## Quick Start
+
+Install the addon from the [latest release](https://github.com/Booyaka101/foreversniper/releases/tag/v0.6.50) (targets WoW Forever `Interface: 16001`; `TradeSkillMaster` is optional). Saved data is preserved when upgrading from `0.6.49`.
+
+In game, open the Auction House and start scanning:
+
+```text
+/fsn feed             live deal window
+/fsn scan             request a full snapshot (0..N-1)
+/fsn watch [Item] 3g  absolute price rule
+/fsn profit 10s       minimum estimated net profit
+/fsn sell             selling view and owned-auction refresh
+/fsn purchase         inspect an unresolved purchase
+/fsn help             all commands
+```
+
+Run the dependency-free desktop tools with Node.js 22 or newer (keep every WoW client closed for briefing writes):
+
+```powershell
+# Read the latest SavedVariables purchase trace (read-only)
+node tools/purchase-trace.mjs
+
+# Refresh ForeverSniperBriefing with WoW closed
+node tools/forever-desktop.mjs
+```
+
+Run the local test suite and strict simulator:
+
+```text
+npm ci
+npm test
+node <path-to-wow-addon-sim>/wow-addon-sim.mjs . --strict
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+<a id="pipeline"></a>
+
+## Pipeline
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg">
+  <img alt="Forever Sniper 5-stage pipeline: Scan, Reference, Validate, Optimise, Guard Buy" src=".github/assets/pipeline-light.svg" width="100%">
+</picture>
+
+Every deal starts from a client-observed snapshot, browse page, or 100-key commodity batch summary. Only complete live item tiers can validate a purchase. Candidate evaluation picks the highest estimated net profit prefix below the approved ceiling (or compares against a verified NPC merchant payout when both exits qualify), and every Buy requires a hardware click plus quote-time rechecks of unit price, exact total, budget, reserve, and stock exposure.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+<a id="commands"></a>
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `/fsn scan` | Request a full snapshot (`0..N-1`); waits up to 30s if busy |
+| `/fsn sweep <2-30>` | Set the fallback tick (seconds), not the event-driven interval |
+| `/fsn feed` | Open the live deal window |
+| `/fsn status` | Mode, pool sizes, revisit latencies, focused Buy reason |
+| `/fsn diagnostics` | Matched purchase timing stages and retry records |
+| `/fsn why` | Sampled AH ceiling/profit rejection arithmetic and near-miss depth |
+| `/fsn batch on\|off` | Toggle 100-key commodity summary batches (default on) |
+| `/fsn targeted on\|off` | Toggle the 101-material Normal Horde / Forever-EU seed |
+| `/fsn prebuy on\|off` | Toggle two-press diagnostic comparison (default off) |
+| `/fsn keep <amount>` | Reserve at least this much gold before spending |
+| `/fsn max <amount>` | Set per-purchase spend cap |
+| `/fsn thresh <pct>` | Set discovery ceiling (default 70% of trusted reference) |
+| `/fsn profit <amount>` | Set minimum estimated net profit |
+| `/fsn stock [item] [n\|inherit\|0]` | View or configure exposure caps and reservations |
+| `/fsn received <itemID>` | Acknowledge all reserved purchases of an item collected |
+| `/fsn watch [Item] <price>` | Add an absolute price rule |
+| `/fsn tsm [itemID\|on\|off]` | Inspect or toggle optional TSM realm references |
+| `/fsn sales [itemID\|on\|off\|rate N\|share N]` | Inspect or tune regional liquidity and exposure limits |
+| `/fsn vendor [on\|off\|forget ID]` | Inspect verified NPC payouts and one-time merchant sale marks |
+| `/fsn capture once\|off` | Arm a single local failure-overlay screenshot |
+| `/fsn purchase` | Inspect an unresolved purchase |
+| `/fsn sell` | Selling view and owned-auction refresh |
+| `/fsn help` | List all slash commands |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+<a id="telemetry"></a>
+
+## Telemetry
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/metrics-dark.svg">
+  <img alt="Forever Sniper simulated scheduling metrics and policy defaults" src=".github/assets/metrics-light.svg" width="100%">
+</picture>
+
+Scheduling numbers come from deterministic simulations documented below (immediate responses, no purchase pauses), not measured live-client detection speed or guaranteed win rates. See [VERIFICATION.md](VERIFICATION.md) for regression logs and live-screenshot diagnostics.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+<a id="reference"></a>
+
+## Reference
+
+<details><summary><strong>Scan scheduling</strong></summary>
 
 `/fsn scan` requests a full snapshot. If an item search or the shared throttle
 is busy, one manual request can wait up to 30 seconds for a ready slot. A
@@ -44,7 +194,9 @@ Server delays, pagination, stock refreshes, history availability, and other addo
 still affect coverage. These scheduling changes do not establish a measured
 live-client detection speed or guarantee winning a contested listing.
 
-## Purchase timing and new-search comparison
+</details>
+
+<details><summary><strong>Purchase timing and new-search comparison</strong></summary>
 
 `/fsn diagnostics` records matched purchase attempts with detection-to-search,
 search-to-completion, validation-to-click, click-to-quote and detection-to-quote
@@ -82,7 +234,9 @@ can still disagree with a purchase quote; the server exposes no snapshot age.
 The setting is off by default and does not change the scanning strategy, saved
 prices or purchase ceilings. `/fsn targeted off` selects broad scanning separately.
 
-## Experimental batch discovery
+</details>
+
+<details><summary><strong>Experimental batch discovery</strong></summary>
 
 ### Targeted Normal Horde materials
 
@@ -193,7 +347,9 @@ During the default-on rollout, compare batches on/off with the same
 known items: completed keys per minute, revisit delays, candidate-to-alert time,
 timeouts and stale-result rejections. Last response time is not listing age.
 
-## Depth-based deal selection
+</details>
+
+<details><summary><strong>Depth-based deal selection</strong></summary>
 
 Market and dump candidates compare every complete price-tier prefix below the
 existing approved ceiling. The highest estimated net profit wins; ties favour
@@ -207,7 +363,9 @@ They are estimates, not proof of demand or realised profit. Existing quality,
 competition, profit, complete-result, and freshness checks still apply. Absolute
 watch rules and vendor exits retain their existing full-lot selection.
 
-## Recovering remaining cheap stock
+</details>
+
+<details><summary><strong>Recovering remaining cheap stock</strong></summary>
 
 ### Local debugging
 
@@ -270,7 +428,9 @@ and leftover cheap units count toward the competition limit. Cheap stock may
 remain, so this is not a claim that the floor is cleared or that resale is assured.
 `/fsn diagnostics` includes `remainder retry` and `remainder ready` records.
 
-## Spending and stock controls
+</details>
+
+<details><summary><strong>Spending and stock controls</strong></summary>
 
 ```text
 /fsn keep 10g             reserve at least 10g
@@ -305,7 +465,9 @@ It clears reservations, not inventory or owned-auction counts, and refuses to ru
 while a purchase outcome is unresolved. Selling or consuming items does not
 automatically clear these reservations.
 
-## Purchase safeguards
+</details>
+
+<details><summary><strong>Purchase safeguards</strong></summary>
 
 ### Candidate selection and history
 
@@ -510,16 +672,9 @@ Only a server outcome (or the existing explicit user reconciliation) settles a
 purchase and reserves its units. API acceptance alone is not a purchase receipt.
 Individual-listing purchases remain disabled.
 
-```text
-/fsn feed             live deal window
-/fsn watch [Item] 3g  absolute price rule
-/fsn profit 10s       minimum estimated net profit
-/fsn sell             selling view and owned-auction refresh
-/fsn purchase         inspect an unresolved purchase
-/fsn help             all commands
-```
+</details>
 
-## Desktop briefing helper
+<details><summary><strong>Desktop briefing helper</strong></summary>
 
 With every WoW client closed, run the dependency-free helper with Node.js 22 or
 newer:
@@ -541,7 +696,9 @@ source before replacing the file, and saves a `.desktop-bak` backup plus per-acc
 the helper lock cannot prevent the game from starting. Listing disappearances
 are observations, not confirmed sales. Recheck live prices before buying.
 
-## Development
+</details>
+
+<details><summary><strong>Development &amp; verification</strong></summary>
 
 Version **0.6.50** preserves the owner's installed **0.6.49** as its baseline,
 including changes that were absent from the older main branch. Saved data is
@@ -553,7 +710,14 @@ npm test
 node <path-to-wow-addon-sim>/wow-addon-sim.mjs . --strict
 ```
 
-Tests execute production Lua with Fengari, including depth selection, all risk
-gates, quote-time policy changes, complete-search events, and outcome accounting.
-They also compare the optimiser against exhaustive prefix evaluation. Simulation
-cannot establish the real client's protected-call contract or live trading results.
+Tests execute production Lua with Fengari across 12 specs (`test/*.test.mjs`),
+including depth selection, all risk gates, quote-time policy changes,
+complete-search events, and outcome accounting. They also compare the optimiser
+against exhaustive prefix evaluation. Simulation cannot establish the real
+client's protected-call contract or live trading results.
+
+CI (`.github/workflows/ci.yml`) runs three jobs on `main` and pull requests:
+`test` (Node 22 + Fengari), `lint` (`wow-secret-lint`), and `sim`
+(`wow-addon-sim --strict` and `--scenario ah`).
+
+</details>
