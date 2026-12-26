@@ -30,7 +30,10 @@
   <a href="#reference">Reference</a>
 </p>
 
-Local auction deal finder for WoW: Forever. It learns prices from auction observations, validates complete live commodity tiers, and presents positions you can choose to buy. TradeSkillMaster is not required.
+**World of Warcraft Auction House addon** for WoW: Forever (unrelated to Call of Duty). It learns prices from client auction scans, validates complete live commodity tiers, and presents positions you can buy manually with a hardware click. TradeSkillMaster is optional.
+
+- **Latest release:** [Download ForeverSniper-0.6.50.zip](https://github.com/Booyaka101/foreversniper/releases/download/v0.6.50/ForeverSniper-0.6.50.zip) ([v0.6.50 notes](https://github.com/Booyaka101/foreversniper/releases/tag/v0.6.50), MIT)
+- **Game & install:** WoW: Forever beta `1.60.x` (`Interface: 16001`). Extract `ForeverSniper` into `Interface/AddOns/`, open the Auction House, and run `/fsn feed`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.svg">
