@@ -694,14 +694,14 @@ for (const priority of [false, true]) test(`1146-item broad coverage benchmark w
     S.readBatch()
   end
   slots(180)
-  for id=1,1146 do assert(checked[id] and now-checked[id]<=57) end
+  for id=1,1146 do assert(checked[id] and now-checked[id]<=26) end
   assert(count('batch')==135 and count('browse')==45 and count('target')==0)
   for lane,m in ipairs(metrics) do
     print(string.format('COVERAGE priority=${priority} lane=%d mean=%.2fs max=%.2fs repeats=%d',lane,m.total/m.count,m.max,m.count))
   end
   if ${priority} then
-    assert(metrics[1].total/metrics[1].count<2 and metrics[1].max<=3)
-    assert(metrics[2].max<=57 and S.sweepStats.batchPriorityEligible==101)
+    assert(metrics[1].total/metrics[1].count<4 and metrics[1].max<=4)
+    assert(metrics[2].max<=26 and S.sweepStats.batchPriorityEligible==101)
     assert(S.sweepStats.batchLanes.priority and S.sweepStats.batchLanes.coverage)
   else assert(metrics[1].total/metrics[1].count>14) end
 `));

@@ -4352,6 +4352,7 @@ do
         S.wakeSweep()
     end
 
+    S.broadPrioritySlots = 40
     function S.startBatch()
         if not cfg.batch or S.batchDisabled or S.deepScan or blizzardBrowseActive()
             or type(C_AuctionHouse.SearchForItemKeys) ~= "function"
@@ -4378,7 +4379,7 @@ do
             end
         end
         -- Keep broad coverage, but revisit the market-matched material seed
-        -- more often. At least 25 slots remain for oldest-first coverage.
+        -- more often. All remaining slots go to the oldest unchecked keys.
         table.sort(candidates, function(a, b)
             if a.checked ~= b.checked then return a.checked < b.checked end
             return a.id < b.id
@@ -4397,7 +4398,7 @@ do
         for _, candidate in ipairs(candidates) do
             if priorityPool and priorityPool[candidate.id] then
                 priorityCount = priorityCount + 1
-                if #keys < 75 then add(candidate) end
+                if #keys < S.broadPrioritySlots then add(candidate) end
             end
         end
         for _, candidate in ipairs(candidates) do
@@ -6571,8 +6572,8 @@ SlashCmdList.FOREVERSNIPER = function(msg)
         printf("batch revisit last/mean/max %.2f/%.2f/%.2fs (%d repeated item checks). Includes scheduling and server waits, not listing age.",
             ss.batchRevisitLast or 0, (ss.batchRevisitTotal or 0) / math.max(1, ss.batchRevisitCount or 0),
             ss.batchRevisitMax or 0, ss.batchRevisitCount or 0)
-        printf("batch allocation: %d eligible; %d market-matched priority materials; up to 75 priority keys plus at least 25 oldest-first keys per broad batch. Unused priority slots return to coverage.",
-            ss.batchEligible or 0, ss.batchPriorityEligible or 0)
+        printf("batch allocation: %d eligible; %d market-matched priority materials; up to %d reserved priority slots plus at least %d oldest-first slots per full broad batch. Unused priority slots return to coverage.",
+            ss.batchEligible or 0, ss.batchPriorityEligible or 0, S.broadPrioritySlots, 100-S.broadPrioritySlots)
         for _, lane in ipairs({"priority", "coverage"}) do
             local metric = ss.batchLanes and ss.batchLanes[lane]
             if metric then printf("%s batch revisit mean/max %.2f/%.2fs (%d repeats).", lane,
