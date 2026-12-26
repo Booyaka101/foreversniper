@@ -8,7 +8,7 @@
   &nbsp;
   <a href="#pipeline"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><img src=".github/assets/btn-2-light.svg" height="34" alt="Pipeline"></picture></a>
   &nbsp;
-  <a href="https://github.com/Booyaka101/foreversniper/releases/tag/v0.6.50"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><img src=".github/assets/btn-3-light.svg" height="34" alt="Release v0.6.50"></picture></a>
+  <a href="https://github.com/Booyaka101/foreversniper/releases/tag/v0.7.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><img src=".github/assets/btn-3-light.svg" height="34" alt="Release v0.7.0"></picture></a>
 </p>
 
 <p align="center">
@@ -32,7 +32,7 @@
 
 **World of Warcraft Auction House addon** for WoW: Forever (unrelated to Call of Duty). It learns prices from client auction scans, validates complete live commodity tiers, and presents positions you can buy manually with a hardware click. TradeSkillMaster is optional.
 
-- **Latest release:** [Download ForeverSniper-0.6.50.zip](https://github.com/Booyaka101/foreversniper/releases/download/v0.6.50/ForeverSniper-0.6.50.zip) ([v0.6.50 notes](https://github.com/Booyaka101/foreversniper/releases/tag/v0.6.50), MIT)
+- **Latest release:** [Download ForeverSniper-0.7.0.zip](https://github.com/Booyaka101/foreversniper/releases/download/v0.7.0/ForeverSniper-0.7.0.zip) ([v0.7.0 notes](https://github.com/Booyaka101/foreversniper/releases/tag/v0.7.0), MIT)
 - **Game & install:** WoW: Forever beta `1.60.x` (`Interface: 16001`). Extract `ForeverSniper` into `Interface/AddOns/`, open the Auction House, and run `/fsn feed`.
 
 <picture>
@@ -49,7 +49,7 @@
 
 ## Quick Start
 
-Install the addon from the [latest release](https://github.com/Booyaka101/foreversniper/releases/tag/v0.6.50) (targets WoW Forever `Interface: 16001`; `TradeSkillMaster` is optional). Saved data is preserved when upgrading from `0.6.49`.
+Install the addon from the [latest release](https://github.com/Booyaka101/foreversniper/releases/tag/v0.7.0) (targets WoW Forever `Interface: 16001`; `TradeSkillMaster` is optional). Saved data is preserved when upgrading from `0.6.50`.
 
 In game, open the Auction House and start scanning:
 
@@ -702,6 +702,8 @@ are observations, not confirmed sales. Recheck live prices before buying.
 </details>
 
 <details><summary><strong>Development &amp; verification</strong></summary>
+
+Version **0.7.0** rolls up all `main` changes since `0.6.50` (optional TSM realm and regional sales integration, vendor-flip and AH-exit comparisons, deep-coverage resume, purchase timing and `ForeverSniperTrace`, MIT license, and 296 Fengari tests). Saved data is preserved.
 
 Version **0.6.50** preserves the owner's installed **0.6.49** as its baseline,
 including changes that were absent from the older main branch. Saved data is
