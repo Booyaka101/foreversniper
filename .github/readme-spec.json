@@ -2,12 +2,12 @@
   "title": "Forever Sniper",
   "repo_slug": "foreversniper",
   "category": "WOW ADDON / MARKET",
-  "meta_right": "v0.6.50 · LUA + NODE 22 · WOW FOREVER",
+  "meta_right": "v0.7.0 · LUA + NODE 22 · WOW FOREVER",
   "tagline": "Auction deal finder for WoW Forever: learns market prices, validates live commodity tiers, and guards every Buy.",
   "schematic": "radar",
   "status": "beta",
   "metrics": [
-    ["VERSION", "v0.6.50"],
+    ["VERSION", "v0.7.0"],
     ["INTERFACE", "16001 (Forever)"],
     ["BATCH SIZE", "100 keys / request"],
     ["TEST SUITES", "12 Fengari specs"]
@@ -15,7 +15,7 @@
   "buttons": [
     {"label": "QUICK START", "primary": true},
     {"label": "PIPELINE"},
-    {"label": "RELEASE v0.6.50"}
+    {"label": "RELEASE v0.7.0"}
   ],
   "pipeline": [
     {
